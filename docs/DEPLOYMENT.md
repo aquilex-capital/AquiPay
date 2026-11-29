@@ -45,6 +45,32 @@ gets it can spend its gas and nothing else.
 docker build -t <registry>/aquipay:0.1.0 .
 ```
 
+### Gagarin Cloud
+
+[![Deploy to Gagarin Cloud](https://my.gagarin.cloud/deploy/kawpijmu/badge.svg)](https://my.gagarin.cloud/deploy/kawpijmu)
+
+The recipe runs the `all` role behind HTTPS, with its own Postgres, for about
+$22 a month. It asks for one env file per input:
+
+| Input | Keys | Becomes |
+|---|---|---|
+| `destination` | `ADDRESS` | `DESTINATION_ADDRESS` |
+| `chains` | `ENABLED` | `CHAINS_ENABLED` |
+| `alchemy` | `API_KEY` | `ALCHEMY_API_KEY` |
+| `webhook` | `URL`, `SECRET` | `WEBHOOK_URL`, `WEBHOOK_SECRET` |
+| `api` | `KEY` | `API_KEY` |
+| `sweeper` | `PRIVATE_KEY` | `SWEEPER_PRIVATE_KEY` |
+
+```sh
+gg recipe install kawpijmu my-aquipay \
+  --input destination=destination.env --input chains=chains.env \
+  --input alchemy=alchemy.env --input webhook=webhook.env \
+  --input api=api.env --input sweeper=sweeper.env
+```
+
+Checkout links use the address your backend calls, so there is nothing else
+to set. Then [fund the sweeper](#fund-the-sweeper).
+
 ### Single host
 
 The `all` role runs everything in one container and applies migrations on

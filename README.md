@@ -10,7 +10,8 @@ your backend a signed webhook, and sweeps the money to your wallet.
 It fits a free Alchemy plan: with no checkout open it makes no RPC calls, and
 with any number open, two per chain per poll.
 
-- **Deploy it:** [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
+- **Deploy it:** [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md), or in one click:
+  [![Deploy to Gagarin Cloud](https://my.gagarin.cloud/deploy/kawpijmu/badge.svg)](https://my.gagarin.cloud/deploy/kawpijmu)
 - **Connect your backend:** [docs/INTEGRATION.md](docs/INTEGRATION.md)
 
 ## How it works
