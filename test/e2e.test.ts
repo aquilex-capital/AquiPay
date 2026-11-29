@@ -933,6 +933,31 @@ describe('AquiPay', () => {
       expect(await statuses(invoice.id)).toEqual(['confirmed'])
     })
 
+    it('reads the logs of the rest when the RPC refuses a past balance midway', async () => {
+      const invoice = await createInvoice('refused-midway')
+      await tick()
+      await pay(invoice.address, '16')
+      await chainClient.mine({ blocks: 30 })
+      const { context, warnings } = recording()
+      // The balance the search starts from, and none after it.
+      let answered = false
+      const methods = await withFault(
+        (call) => {
+          if (!usdtCallTo(call)) return undefined
+          if (!answered) {
+            answered = true
+            return undefined
+          }
+          return { error: { code: -32000, message: 'missing trie node' } }
+        },
+        () => rpcMethods(() => watcherTick(context, chain)),
+      )
+      expect(answered).toBe(true)
+      expect(warnings).toHaveLength(1)
+      expect(methods.filter((m) => m === 'eth_getLogs').length).toBeGreaterThanOrEqual(4)
+      expect(await statuses(invoice.id)).toEqual(['confirmed'])
+    })
+
     it('reads only logs when HISTORICAL_READS is off', async () => {
       const invoice = await createInvoice('history-off')
       const noHistory: ChainConfig = { ...chain, historicalReads: false }
@@ -1759,20 +1784,25 @@ describe('AquiPay', () => {
         () => setupStatus(withChains(ctx, [{ ...chain, historicalReads: false }])),
       )
       expect(off.chains[0]!.warnings).toEqual([])
-      // On a chain younger than the blocks it looks back, it looks at the first.
+      // It looks a thousand blocks back, or at the first block of a chain younger
+      // than that, whatever the age of the local chain the tests run on.
       // (Answered here, as anvil does not keep the state of every old block.)
-      const pastReads: unknown[] = []
-      const young = await withFault(
-        (call) => {
-          if (call.method === 'eth_blockNumber') return { result: '0x5' }
-          if (call.method !== 'eth_getBalance' || call.params[1] === 'latest') return undefined
-          pastReads.push(call.params[1])
-          return { result: '0x0' }
-        },
-        () => setupStatus(ctx),
-      )
-      expect(pastReads).toEqual(['0x0'])
-      expect(young.chains[0]!.warnings).toEqual([])
+      const pastReadsAt = async (latest: number) => {
+        const reads: unknown[] = []
+        const status = await withFault(
+          (call) => {
+            if (call.method === 'eth_blockNumber') return { result: toHex(latest) }
+            if (call.method !== 'eth_getBalance' || call.params[1] === 'latest') return undefined
+            reads.push(call.params[1])
+            return { result: '0x0' }
+          },
+          () => setupStatus(ctx),
+        )
+        expect(status.chains[0]!.warnings).toEqual([])
+        return reads
+      }
+      expect(await pastReadsAt(5)).toEqual(['0x0'])
+      expect(await pastReadsAt(2000)).toEqual([toHex(1000)])
     })
 
     it('reports an RPC that is down without the key in its URL', async () => {
