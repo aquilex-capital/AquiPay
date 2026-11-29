@@ -453,7 +453,8 @@ describe('AquiPay', () => {
     })
 
     it('links to the checkout on the host the merchant called, as the proxy reports it', async () => {
-      const headers = { ...AUTH, host: 'pay.example.com', 'x-forwarded-proto': 'https' }
+      // X-Forwarded-Host is the caller's to write, so it must not move the link.
+      const headers = { ...AUTH, host: 'pay.example.com', 'x-forwarded-proto': 'https', 'x-forwarded-host': 'evil.example' }
       const created = await app.inject({ method: 'POST', url: '/v1/invoices', headers, payload: { reference: 'origin' } })
       const { id } = created.json()
       const link = `https://pay.example.com/checkout/${id}`

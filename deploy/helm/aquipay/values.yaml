@@ -6,8 +6,9 @@ image:
 imagePullSecrets: []
 
 config:
-  # Public origin of the checkout page, without a trailing slash. Leave it
-  # empty and checkout links follow the host your backend called.
+  # Public origin of the checkout page, without a trailing slash. Empty, it is
+  # https://<ingress.host> with the ingress on, and otherwise checkout links
+  # follow the host your backend called.
   publicBaseUrl: ""
   # Where topup.confirmed events are POSTed.
   webhookUrl: https://app.example.com/webhooks/aquipay

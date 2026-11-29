@@ -193,20 +193,23 @@ function perChain(env: Env, name: string, suffix: string): string {
 }
 
 /**
- * RPC_URLS_<CHAIN> if it is set, else the chain's Alchemy endpoint for
- * ALCHEMY_API_KEY. The key ends up in a URL path, so it is checked; the error
+ * ALCHEMY_API_KEY, which ends up in a URL path, so it is checked; the error
  * names the variable and never its value.
  */
-function rpcUrlsOf(env: Env, suffix: string, alchemy: string | undefined): string[] {
-  const urls = (env[`RPC_URLS_${suffix}`] ?? '').split(',').map((url) => url.trim()).filter(Boolean)
-  if (urls.length > 0) return urls
+function alchemyKey(env: Env): string | undefined {
   const key = env.ALCHEMY_API_KEY
-  if (!key || !alchemy) return []
-  if (!/^[A-Za-z0-9_-]+$/.test(key)) throw new Error('ALCHEMY_API_KEY must be letters, digits, - and _ only')
+  if (key && !/^[A-Za-z0-9_-]+$/.test(key)) throw new Error('ALCHEMY_API_KEY must be letters, digits, - and _ only')
+  return key || undefined
+}
+
+/** RPC_URLS_<CHAIN> if it is set, else the chain's Alchemy endpoint for the key. */
+function rpcUrlsOf(env: Env, suffix: string, alchemy: string | undefined, key: string | undefined): string[] {
+  const urls = (env[`RPC_URLS_${suffix}`] ?? '').split(',').map((url) => url.trim()).filter(Boolean)
+  if (urls.length > 0 || !key || !alchemy) return urls
   return [`https://${alchemy}.g.alchemy.com/v2/${key}`]
 }
 
-function loadChain(env: Env, key: string): ChainConfig {
+function loadChain(env: Env, key: string, alchemy: string | undefined): ChainConfig {
   const defaults = CHAIN_DEFAULTS[key]
   if (!defaults) {
     throw new Error(`Unknown chain "${key}". Known: ${Object.keys(CHAIN_DEFAULTS).join(', ')}`)
@@ -231,7 +234,7 @@ function loadChain(env: Env, key: string): ChainConfig {
       ? address(env, perChain(env, 'MULTICALL3_ADDRESS', suffix))
       : MULTICALL3,
     historicalReads: boolean(env, perChain(env, 'HISTORICAL_READS', suffix), true),
-    rpcUrls: rpcUrlsOf(env, suffix, defaults.alchemy),
+    rpcUrls: rpcUrlsOf(env, suffix, defaults.alchemy, alchemy),
     alchemy: defaults.alchemy !== undefined,
     maxGasPriceWei: maxGasPrice ? parseGwei(maxGasPrice) : undefined,
     explorerTx: defaults.explorerTx,
@@ -265,6 +268,7 @@ function factoryOf(env: Env): { factory: Address; destination?: Address } {
 export function loadConfig(env: Env = process.env): Config {
   const { factory, destination } = factoryOf(env)
   const chainKeys = required(env, 'CHAINS_ENABLED').split(',').map((key) => key.trim().toLowerCase()).filter(Boolean)
+  const alchemy = alchemyKey(env)
   const sweeperKey = env.SWEEPER_PRIVATE_KEY
   if (sweeperKey && !/^0x[0-9a-fA-F]{64}$/.test(sweeperKey)) {
     throw new Error('SWEEPER_PRIVATE_KEY must be a 0x-prefixed 32-byte hex string')
@@ -279,7 +283,7 @@ export function loadConfig(env: Env = process.env): Config {
     factory,
     destination,
     implementation: implementationAddress(factory),
-    chains: chainKeys.map((key) => loadChain(env, key)),
+    chains: chainKeys.map((key) => loadChain(env, key, alchemy)),
     sweeperPrivateKey: sweeperKey as Hex | undefined,
     sweepIntervalMs: positiveInt(env, 'SWEEP_INTERVAL_SECONDS', 3600) * 1000,
     sweepBatchSize: positiveInt(env, 'SWEEP_BATCH_SIZE', 50),

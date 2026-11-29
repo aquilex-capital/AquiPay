@@ -187,6 +187,11 @@ they agree.
 chart sets the new name. `ALCHEMY_API_KEY` can replace your `RPC_URLS_<CHAIN>`
 settings, which still work and take precedence.
 
+The image now runs the `all` role when given no arguments; it used to run
+`api`. The chart names every role, so it is unaffected. If your own manifests
+relied on the default to run API replicas, pass `api` explicitly, or each
+replica also runs a watcher, a dispatcher and a sweeper.
+
 ## Operations
 
 - **Gas cap.** `MAX_GAS_PRICE_GWEI_<CHAIN>` holds sweeps while gas costs more,

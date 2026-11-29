@@ -1,11 +1,14 @@
 // Tests that need neither a chain nor a database.
 import { concatHex, getAddress, getContractAddress, keccak256, pad, parseGwei, slice, toHex, zeroAddress, type Hex } from 'viem'
+import { pino } from 'pino'
+import { createPublicClient, fallback, http } from 'viem'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { renderCheckout, renderNotFound } from '../src/api/checkout.ts'
 import { isRole, loop } from '../src/app.ts'
 import { FACTORY_BYTECODE } from '../src/bytecode.ts'
 import { loadConfig, MULTICALL3 } from '../src/config.ts'
 import { rpcTransport, type Context } from '../src/context.ts'
+import { scrubRpcUrls } from '../src/redact.ts'
 import { signPayload, verifySignature } from '../src/dispatcher.ts'
 import {
   CREATE2_DEPLOYER,
@@ -106,6 +109,8 @@ describe('loadConfig', () => {
     }
     expect(message).toBe('ALCHEMY_API_KEY must be letters, digits, - and _ only')
     expect(message).not.toContain(key)
+    // Checked even where no chain would use it, so a later change of chains cannot surface it.
+    expect(() => loadConfig({ ...BASE_ENV, RPC_URLS_ARBITRUM: 'https://a.example', ALCHEMY_API_KEY: key })).toThrow('ALCHEMY_API_KEY')
   })
 
   it('no longer reads CHAINS', () => {
@@ -496,5 +501,44 @@ describe('rpcTransport', () => {
   it('refuses to build a client for a chain with no RPC URLs', () => {
     const [chain] = loadConfig(BASE_ENV).chains
     expect(() => rpcTransport(chain!)).toThrow('set ALCHEMY_API_KEY, or RPC_URLS_ARBITRUM')
+  })
+})
+
+describe('scrubRpcUrls', () => {
+  const SECRET = 'alchemy-key-do-not-leak'
+
+  /** What a pino logger with the hook writes for `fields`. */
+  function logged(rpcUrls: string[], fields: object): string {
+    const lines: string[] = []
+    const log = pino({ hooks: { streamWrite: scrubRpcUrls(rpcUrls) } }, { write: (line: string) => void lines.push(line) })
+    log.error(fields, 'pass failed')
+    return lines.join('')
+  }
+
+  it('keeps the key in a failing RPC call out of the logs', async () => {
+    const url = `http://127.0.0.1:1/v2/${SECRET}`
+    const client = createPublicClient({ transport: fallback([http(url, { timeout: 2000 })]) })
+    const err = await client.getBlockNumber().catch((error: unknown) => error)
+    // viem puts the whole URL in the error, so without the hook the key is logged.
+    expect(logged([], { err })).toContain(SECRET)
+    const line = logged([url], { err })
+    expect(line).not.toContain(SECRET)
+    expect(line).toContain('http://127.0.0.1:1…')
+  })
+
+  it('scrubs the Alchemy URLs loadConfig builds', () => {
+    const { chains } = loadConfig({ ...BASE_ENV, CHAINS_ENABLED: 'arbitrum,bsc', ALCHEMY_API_KEY: SECRET })
+    const urls = chains.flatMap((chain) => chain.rpcUrls)
+    const line = logged(urls, { err: new Error(`HTTP request failed.\n\nURL: ${urls[1]}`), url: urls[0] })
+    expect(line).not.toContain(SECRET)
+    expect(line).toContain('https://bnb-mainnet.g.alchemy.com…')
+  })
+
+  it('scrubs credentials, queries and URLs it cannot parse, and leaves bare origins alone', () => {
+    const line = logged(['https://user:hunter2@rpc.example/', 'https://rpc.example/?apikey=s3cret', 'not a url', 'https://open.example'], {
+      msg: 'https://user:hunter2@rpc.example/ https://rpc.example/?apikey=s3cret not a url https://open.example',
+    })
+    for (const secret of ['hunter2', 's3cret', 'not a url']) expect(line).not.toContain(secret)
+    expect(line).toContain('https://open.example')
   })
 })

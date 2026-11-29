@@ -87,8 +87,10 @@ export function buildServer(ctx: Context): FastifyInstance {
     swept_at: row.swept_at,
   })
 
-  // PUBLIC_BASE_URL if set, else the origin the merchant called, as the proxy in front reports it.
-  const originOf = (request: FastifyRequest) => config.publicBaseUrl ?? `${request.protocol}://${request.host}`
+  // PUBLIC_BASE_URL if set, else the origin the merchant called. The Host
+  // header, not X-Forwarded-Host: the ingress routes on Host, so only names
+  // that reach this server can appear there; any caller can write the other.
+  const originOf = (request: FastifyRequest) => config.publicBaseUrl ?? `${request.protocol}://${request.headers.host}`
 
   const presentInvoice = (origin: string, row: InvoiceRow, transfers: TransferRow[] = []) => ({
     id: row.id,
@@ -150,7 +152,8 @@ export function buildServer(ctx: Context): FastifyInstance {
         select id, reference, metadata, address, created_at, expires_at from invoices
         ${query.reference ? sql`where reference = ${query.reference}` : sql``}
         order by created_at desc limit ${query.limit}`
-      return { data: rows.map((row) => presentInvoice(originOf(request), row)) }
+      const origin = originOf(request)
+      return { data: rows.map((row) => presentInvoice(origin, row)) }
     })
 
     api.get('/v1/invoices/:id', async (request, reply) => {
