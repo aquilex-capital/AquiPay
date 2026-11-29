@@ -33,6 +33,10 @@ jobs:
       - run: npm ci
       - name: Start Postgres and anvil
         run: docker compose up -d --wait postgres anvil
+      # forge runs in the foundry image as its own user, which cannot create
+      # directories in the runner's checkout.
+      - name: Let forge write its output
+        run: mkdir -p contracts/out contracts/cache && chmod a+w contracts/out contracts/cache
       - run: npm run contracts:lint
       - run: npm run contracts:build
       - run: npm run contracts:test
