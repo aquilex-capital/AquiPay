@@ -17,4 +17,4 @@ USER node
 EXPOSE 8080
 # One image, several roles: api | watcher | dispatcher | sweeper | migrate | check | all
 ENTRYPOINT ["node", "dist/main.js"]
-CMD ["api"]
+CMD ["all"]

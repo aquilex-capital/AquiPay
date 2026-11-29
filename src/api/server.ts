@@ -1,5 +1,5 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
-import Fastify, { type FastifyBaseLogger, type FastifyInstance } from 'fastify'
+import Fastify, { type FastifyBaseLogger, type FastifyInstance, type FastifyRequest } from 'fastify'
 import { getAddress } from 'viem'
 import { z } from 'zod'
 import type { Context } from '../context.ts'
@@ -87,12 +87,17 @@ export function buildServer(ctx: Context): FastifyInstance {
     swept_at: row.swept_at,
   })
 
-  const presentInvoice = (row: InvoiceRow, transfers: TransferRow[] = []) => ({
+  // PUBLIC_BASE_URL if set, else the origin the merchant called. The Host
+  // header, not X-Forwarded-Host: the ingress routes on Host, so only names
+  // that reach this server can appear there; any caller can write the other.
+  const originOf = (request: FastifyRequest) => config.publicBaseUrl ?? `${request.protocol}://${request.headers.host}`
+
+  const presentInvoice = (origin: string, row: InvoiceRow, transfers: TransferRow[] = []) => ({
     id: row.id,
     reference: row.reference,
     metadata: row.metadata,
     address: getAddress(row.address),
-    checkout_url: `${config.publicBaseUrl}/checkout/${row.id}`,
+    checkout_url: `${origin}/checkout/${row.id}`,
     created_at: row.created_at,
     expires_at: row.expires_at,
     networks,
@@ -138,7 +143,7 @@ export function buildServer(ctx: Context): FastifyInstance {
         values (${id}, ${body.reference}, ${sql.json(body.metadata as never)}, ${salt}, ${address}, ${config.factory.toLowerCase()},
                 now() + make_interval(secs => ${config.invoiceTtlSeconds}))
         returning id, reference, metadata, address, created_at, expires_at`
-      return reply.code(201).send(presentInvoice(row!))
+      return reply.code(201).send(presentInvoice(originOf(request), row!))
     })
 
     api.get('/v1/invoices', async (request) => {
@@ -147,7 +152,8 @@ export function buildServer(ctx: Context): FastifyInstance {
         select id, reference, metadata, address, created_at, expires_at from invoices
         ${query.reference ? sql`where reference = ${query.reference}` : sql``}
         order by created_at desc limit ${query.limit}`
-      return { data: rows.map((row) => presentInvoice(row)) }
+      const origin = originOf(request)
+      return { data: rows.map((row) => presentInvoice(origin, row)) }
     })
 
     api.get('/v1/invoices/:id', async (request, reply) => {
@@ -155,7 +161,7 @@ export function buildServer(ctx: Context): FastifyInstance {
       const [row] = await sql<InvoiceRow[]>`
         select id, reference, metadata, address, created_at, expires_at from invoices where id = ${id}`
       if (!row) return reply.code(404).send({ error: 'not_found' })
-      return presentInvoice(row, await transfersOf(id))
+      return presentInvoice(originOf(request), row, await transfersOf(id))
     })
 
     // What is set up on each chain and what is left to do, as the check role

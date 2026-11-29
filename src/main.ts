@@ -3,6 +3,7 @@ import { pino } from 'pino'
 import { isRole, ROLES, run } from './app.ts'
 import { loadConfig } from './config.ts'
 import { connect } from './db.ts'
+import { scrubRpcUrls } from './redact.ts'
 
 async function main() {
   const role = process.argv[2] ?? 'api'
@@ -12,7 +13,11 @@ async function main() {
   }
 
   const config = loadConfig()
-  const log = pino({ level: process.env.LOG_LEVEL ?? 'info', base: { role } })
+  const log = pino({
+    level: process.env.LOG_LEVEL ?? 'info',
+    base: { role },
+    hooks: { streamWrite: scrubRpcUrls(config.chains.flatMap((chain) => chain.rpcUrls)) },
+  })
   const sql = connect(config.databaseUrl)
 
   const shutdown = new AbortController()

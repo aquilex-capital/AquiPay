@@ -20,9 +20,18 @@ app.kubernetes.io/instance: {{ .root.Release.Name }}
 app.kubernetes.io/component: {{ .component }}
 {{- end -}}
 
+{{/* config.publicBaseUrl, or the ingress's own host, so checkout links never depend on how the backend reached the API. */}}
+{{- define "aquipay.publicBaseUrl" -}}
+{{- if .Values.config.publicBaseUrl -}}
+{{ .Values.config.publicBaseUrl }}
+{{- else if .Values.ingress.enabled -}}
+{{ ternary "https" "http" .Values.ingress.tls.enabled }}://{{ .Values.ingress.host }}
+{{- end -}}
+{{- end -}}
+
 {{/* Non-secret settings shared by every role. `chains` overrides the chain list. */}}
 {{- define "aquipay.env" -}}
-- name: CHAINS
+- name: CHAINS_ENABLED
   value: {{ .chains | default (join "," .root.Values.config.chains) | quote }}
 {{- with .root.Values.config }}
 {{- if not (or .destinationAddress .forwarderFactoryAddress) }}
@@ -37,8 +46,10 @@ app.kubernetes.io/component: {{ .component }}
   value: {{ . | quote }}
 {{- end }}
 {{- end }}
+{{- with (include "aquipay.publicBaseUrl" .root) }}
 - name: PUBLIC_BASE_URL
-  value: {{ .root.Values.config.publicBaseUrl | quote }}
+  value: {{ . | quote }}
+{{- end }}
 - name: WEBHOOK_URL
   value: {{ .root.Values.config.webhookUrl | quote }}
 {{- range $name, $value := .root.Values.config.extraEnv }}

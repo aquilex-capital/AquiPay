@@ -7,6 +7,8 @@ interface ChainDefaults {
   name: string
   /** Canonical USDT contract. Transfers of any other token are ignored. */
   usdt?: Address
+  /** The network's subdomain at Alchemy, `<network>.g.alchemy.com`; absent where Alchemy has none. */
+  alchemy?: string
   decimals: number
   confirmations: number
   minTopup: string
@@ -29,6 +31,7 @@ const CHAIN_DEFAULTS: Record<string, ChainDefaults> = {
     viemChain: mainnet,
     name: 'Ethereum',
     usdt: '0xdAC17F958D2ee523a2206206994597C13D831ec7',
+    alchemy: 'eth-mainnet',
     decimals: 6,
     confirmations: 12,
     minTopup: '20',
@@ -40,6 +43,7 @@ const CHAIN_DEFAULTS: Record<string, ChainDefaults> = {
     viemChain: arbitrum,
     name: 'Arbitrum One',
     usdt: '0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9',
+    alchemy: 'arb-mainnet',
     decimals: 6,
     confirmations: 60,
     minTopup: '10',
@@ -51,6 +55,7 @@ const CHAIN_DEFAULTS: Record<string, ChainDefaults> = {
     viemChain: optimism,
     name: 'Optimism',
     usdt: '0x94b008aA00579c1307B0EF2c499aD98a8ce58e58',
+    alchemy: 'opt-mainnet',
     decimals: 6,
     confirmations: 15,
     minTopup: '10',
@@ -62,6 +67,7 @@ const CHAIN_DEFAULTS: Record<string, ChainDefaults> = {
     viemChain: polygon,
     name: 'Polygon',
     usdt: '0xc2132D05D31c914a87C6611C10748AEb04B58e8F',
+    alchemy: 'polygon-mainnet',
     decimals: 6,
     confirmations: 64,
     minTopup: '10',
@@ -73,6 +79,7 @@ const CHAIN_DEFAULTS: Record<string, ChainDefaults> = {
     viemChain: bsc,
     name: 'BNB Smart Chain',
     usdt: '0x55d398326f99059fF775485246999027B3197955',
+    alchemy: 'bnb-mainnet',
     // BSC USDT is the odd one out: 18 decimals, not 6.
     decimals: 18,
     confirmations: 20,
@@ -110,6 +117,8 @@ export interface ChainConfig {
   /** Whether the RPC answers balance reads at past blocks; without them, changes are found by scanning logs. */
   historicalReads: boolean
   rpcUrls: string[]
+  /** Whether ALCHEMY_API_KEY can serve this chain, so a missing URL can say what to set. */
+  alchemy: boolean
   maxGasPriceWei?: bigint
   explorerTx: string
 }
@@ -117,7 +126,8 @@ export interface ChainConfig {
 export interface Config {
   databaseUrl: string
   port: number
-  publicBaseUrl: string
+  /** Origin of the checkout page; without it, checkout links follow the request that asked for them. */
+  publicBaseUrl?: string
   apiKey?: string
   webhookUrl?: string
   webhookSecret?: string
@@ -182,7 +192,24 @@ function perChain(env: Env, name: string, suffix: string): string {
   return env[`${name}_${suffix}`] ? `${name}_${suffix}` : name
 }
 
-function loadChain(env: Env, key: string): ChainConfig {
+/**
+ * ALCHEMY_API_KEY, which ends up in a URL path, so it is checked; the error
+ * names the variable and never its value.
+ */
+function alchemyKey(env: Env): string | undefined {
+  const key = env.ALCHEMY_API_KEY
+  if (key && !/^[A-Za-z0-9_-]+$/.test(key)) throw new Error('ALCHEMY_API_KEY must be letters, digits, - and _ only')
+  return key || undefined
+}
+
+/** RPC_URLS_<CHAIN> if it is set, else the chain's Alchemy endpoint for the key. */
+function rpcUrlsOf(env: Env, suffix: string, alchemy: string | undefined, key: string | undefined): string[] {
+  const urls = (env[`RPC_URLS_${suffix}`] ?? '').split(',').map((url) => url.trim()).filter(Boolean)
+  if (urls.length > 0 || !key || !alchemy) return urls
+  return [`https://${alchemy}.g.alchemy.com/v2/${key}`]
+}
+
+function loadChain(env: Env, key: string, alchemy: string | undefined): ChainConfig {
   const defaults = CHAIN_DEFAULTS[key]
   if (!defaults) {
     throw new Error(`Unknown chain "${key}". Known: ${Object.keys(CHAIN_DEFAULTS).join(', ')}`)
@@ -207,7 +234,8 @@ function loadChain(env: Env, key: string): ChainConfig {
       ? address(env, perChain(env, 'MULTICALL3_ADDRESS', suffix))
       : MULTICALL3,
     historicalReads: boolean(env, perChain(env, 'HISTORICAL_READS', suffix), true),
-    rpcUrls: (env[`RPC_URLS_${suffix}`] ?? '').split(',').map((url) => url.trim()).filter(Boolean),
+    rpcUrls: rpcUrlsOf(env, suffix, defaults.alchemy, alchemy),
+    alchemy: defaults.alchemy !== undefined,
     maxGasPriceWei: maxGasPrice ? parseGwei(maxGasPrice) : undefined,
     explorerTx: defaults.explorerTx,
   }
@@ -239,7 +267,8 @@ function factoryOf(env: Env): { factory: Address; destination?: Address } {
 
 export function loadConfig(env: Env = process.env): Config {
   const { factory, destination } = factoryOf(env)
-  const chainKeys = required(env, 'CHAINS').split(',').map((key) => key.trim().toLowerCase()).filter(Boolean)
+  const chainKeys = required(env, 'CHAINS_ENABLED').split(',').map((key) => key.trim().toLowerCase()).filter(Boolean)
+  const alchemy = alchemyKey(env)
   const sweeperKey = env.SWEEPER_PRIVATE_KEY
   if (sweeperKey && !/^0x[0-9a-fA-F]{64}$/.test(sweeperKey)) {
     throw new Error('SWEEPER_PRIVATE_KEY must be a 0x-prefixed 32-byte hex string')
@@ -247,14 +276,14 @@ export function loadConfig(env: Env = process.env): Config {
   return {
     databaseUrl: required(env, 'DATABASE_URL'),
     port: positiveInt(env, 'PORT', 8080),
-    publicBaseUrl: (env.PUBLIC_BASE_URL ?? 'http://localhost:8080').replace(/\/+$/, ''),
+    publicBaseUrl: env.PUBLIC_BASE_URL?.replace(/\/+$/, '') || undefined,
     apiKey: env.API_KEY,
     webhookUrl: env.WEBHOOK_URL,
     webhookSecret: env.WEBHOOK_SECRET,
     factory,
     destination,
     implementation: implementationAddress(factory),
-    chains: chainKeys.map((key) => loadChain(env, key)),
+    chains: chainKeys.map((key) => loadChain(env, key, alchemy)),
     sweeperPrivateKey: sweeperKey as Hex | undefined,
     sweepIntervalMs: positiveInt(env, 'SWEEP_INTERVAL_SECONDS', 3600) * 1000,
     sweepBatchSize: positiveInt(env, 'SWEEP_BATCH_SIZE', 50),

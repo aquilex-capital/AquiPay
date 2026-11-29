@@ -7,9 +7,10 @@ on-chain action is a gas transfer on each chain.
 ## You need
 
 - Postgres 13 or later.
-- An RPC URL for each chain. A free plan such as Alchemy's is enough.
+- An Alchemy API key, with each chain's network enabled on its app. The free
+  plan is enough.
 - The wallet that receives the money.
-- An HTTPS hostname for the checkout page.
+- An HTTPS hostname for the API and the checkout page.
 
 ## Configuration
 
@@ -17,13 +18,19 @@ on-chain action is a gas transfer on each chain.
 |---|---|---|
 | `DATABASE_URL` | all roles | Postgres connection string |
 | `DESTINATION_ADDRESS` | all roles | Your wallet, checksummed as your wallet app shows it |
-| `CHAINS` | all roles | Any of `ethereum,arbitrum,optimism,polygon,bsc` |
-| `RPC_URLS_<CHAIN>` | all roles | Comma-separated; later URLs are fallbacks |
-| `PUBLIC_BASE_URL` | api | Origin of the checkout page, e.g. `https://pay.example.com` |
+| `CHAINS_ENABLED` | all roles | Any of `ethereum,arbitrum,optimism,polygon,bsc` |
+| `ALCHEMY_API_KEY` | all roles | Your Alchemy key; AquiPay builds each chain's URL from it |
 | `API_KEY` | api | Bearer token your backend sends |
 | `WEBHOOK_URL` | dispatcher | Where AquiPay POSTs `topup.confirmed` |
 | `WEBHOOK_SECRET` | dispatcher | HMAC key for webhook signatures |
 | `SWEEPER_PRIVATE_KEY` | sweeper | A new key, from `cast wallet new`, that pays gas |
+
+Two more are optional:
+
+| Variable | Read by | Value |
+|---|---|---|
+| `RPC_URLS_<CHAIN>` | all roles | RPC endpoints for one chain in place of Alchemy, comma-separated; later URLs are fallbacks |
+| `PUBLIC_BASE_URL` | api | Origin for checkout links, e.g. `https://pay.example.com`. Unset, a link uses the host your backend called |
 
 AquiPay refuses a `DESTINATION_ADDRESS` without its checksum, so a typo can't
 send your money elsewhere. If the wallet is a Safe, deploy the Safe on every
@@ -37,6 +44,32 @@ gets it can spend its gas and nothing else.
 ```sh
 docker build -t <registry>/aquipay:0.1.0 .
 ```
+
+### Gagarin Cloud
+
+[![Deploy to Gagarin Cloud](https://my.gagarin.cloud/deploy/kawpijmu/badge.svg)](https://my.gagarin.cloud/deploy/kawpijmu)
+
+The recipe runs the `all` role behind HTTPS, with its own Postgres, for about
+$22 a month. It asks for one env file per input:
+
+| Input | Keys | Becomes |
+|---|---|---|
+| `destination` | `ADDRESS` | `DESTINATION_ADDRESS` |
+| `chains` | `ENABLED` | `CHAINS_ENABLED` |
+| `alchemy` | `API_KEY` | `ALCHEMY_API_KEY` |
+| `webhook` | `URL`, `SECRET` | `WEBHOOK_URL`, `WEBHOOK_SECRET` |
+| `api` | `KEY` | `API_KEY` |
+| `sweeper` | `PRIVATE_KEY` | `SWEEPER_PRIVATE_KEY` |
+
+```sh
+gg recipe install kawpijmu my-aquipay \
+  --input destination=destination.env --input chains=chains.env \
+  --input alchemy=alchemy.env --input webhook=webhook.env \
+  --input api=api.env --input sweeper=sweeper.env
+```
+
+Checkout links use the address your backend calls, so there is nothing else
+to set. Then [fund the sweeper](#fund-the-sweeper).
 
 ### Single host
 
@@ -57,21 +90,19 @@ sweeper pod gets the sweeper key.
 ```sh
 kubectl create secret generic aquipay \
   --from-literal=DATABASE_URL=... --from-literal=API_KEY=... \
-  --from-literal=WEBHOOK_SECRET=... \
-  --from-literal=RPC_URLS_ARBITRUM=... --from-literal=RPC_URLS_BSC=... \
-  --from-literal=RPC_URLS_POLYGON=... --from-literal=RPC_URLS_OPTIMISM=...
+  --from-literal=WEBHOOK_SECRET=... --from-literal=ALCHEMY_API_KEY=...
 kubectl create secret generic aquipay-sweeper --from-literal=SWEEPER_PRIVATE_KEY=0x...
 
 helm upgrade --install aquipay deploy/helm/aquipay \
   --set image.repository=<registry>/aquipay \
   --set config.destinationAddress=0xYourWallet \
-  --set config.publicBaseUrl=https://pay.example.com \
   --set config.webhookUrl=https://app.example.com/webhooks/aquipay \
   --set ingress.enabled=true --set ingress.host=pay.example.com
 ```
 
 - The chart enables Arbitrum, BNB Smart Chain, Polygon and Optimism. Change
-  `config.chains` to pick others, and add an `RPC_URLS_<CHAIN>` for each.
+  `config.chains` to pick others, and enable each one's network on your
+  Alchemy app.
   Ethereum is off because a sweep there costs more than a small top-up brings
   in.
 - The ingress serves TLS from the `aquipay-tls` secret. cert-manager can
@@ -151,6 +182,15 @@ Migrations run when the `all` role starts, or in the chart's hook. An install
 on `FORWARDER_FACTORY_ADDRESS` can switch to `DESTINATION_ADDRESS`, set to the
 wallet its factory was made for. With both set, AquiPay won't start unless
 they agree.
+
+`CHAINS` is now `CHAINS_ENABLED`, and AquiPay won't start without it. The
+chart sets the new name. `ALCHEMY_API_KEY` can replace your `RPC_URLS_<CHAIN>`
+settings, which still work and take precedence.
+
+The image now runs the `all` role when given no arguments; it used to run
+`api`. The chart names every role, so it is unaffected. If your own manifests
+relied on the default to run API replicas, pass `api` explicitly, or each
+replica also runs a watcher, a dispatcher and a sweeper.
 
 ## Operations
 

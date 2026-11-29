@@ -6,8 +6,10 @@ image:
 imagePullSecrets: []
 
 config:
-  # Public origin of the checkout page, without a trailing slash.
-  publicBaseUrl: https://pay.example.com
+  # Public origin of the checkout page, without a trailing slash. Empty, it is
+  # https://<ingress.host> with the ingress on, and otherwise checkout links
+  # follow the host your backend called.
+  publicBaseUrl: ""
   # Where topup.confirmed events are POSTed.
   webhookUrl: https://app.example.com/webhooks/aquipay
   # The wallet every payment is swept to, checksummed as your wallet shows it.
@@ -33,8 +35,9 @@ config:
   # The defaults fit a free RPC plan.
   extraEnv: {}
 
-# Secret you create beforehand. Keys: DATABASE_URL, API_KEY, WEBHOOK_SECRET,
-# and RPC_URLS_<CHAIN> (comma-separated) for every chain listed above.
+# Secret you create beforehand. Keys: DATABASE_URL, API_KEY, WEBHOOK_SECRET
+# and ALCHEMY_API_KEY, which serves every chain listed above. RPC_URLS_<CHAIN>
+# (comma-separated) replaces Alchemy for one chain.
 existingSecret: aquipay
 
 api:
