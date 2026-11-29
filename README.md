@@ -85,8 +85,8 @@ in-process coverage can't see it.
 CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs these on every
 pull request: the `test` job runs everything above, with typecheck and the
 coverage gate, and the `container` job builds the image, then migrates and
-serves from it against Postgres. Both must pass before a PR can merge into
-`main`.
+serves from it against Postgres. Branch protection on `main` requires both to
+pass before a PR merges.
 
 ## API
 

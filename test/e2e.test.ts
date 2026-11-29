@@ -933,29 +933,36 @@ describe('AquiPay', () => {
       expect(await statuses(invoice.id)).toEqual(['confirmed'])
     })
 
-    it('reads the logs of the rest when the RPC refuses a past balance midway', async () => {
-      const invoice = await createInvoice('refused-midway')
+    it.each([
+      ['at the first halving', 1],
+      ['after part of the range is searched', 2],
+    ])('reads the logs of the rest when the RPC refuses a past balance %s', async (_, answers) => {
+      const invoice = await createInvoice(`refused-midway-${answers}`)
       await tick()
       await pay(invoice.address, '16')
       await chainClient.mine({ blocks: 30 })
       const { context, warnings } = recording()
-      // The balance the search starts from, and none after it.
-      let answered = false
-      const methods = await withFault(
+      // This address's past balances, from the one the search starts at: the
+      // first few answered, the rest refused. Other open invoices read as usual.
+      const ofInvoice = (call: RpcCall) =>
+        usdtCallTo(call) && (call.params[0] as { data?: string }).data!.includes(invoice.address.slice(2).toLowerCase())
+      let answered = 0
+      await withFault(
         (call) => {
-          if (!usdtCallTo(call)) return undefined
-          if (!answered) {
-            answered = true
+          if (!ofInvoice(call)) return undefined
+          if (answered < answers) {
+            answered++
             return undefined
           }
           return { error: { code: -32000, message: 'missing trie node' } }
         },
-        () => rpcMethods(() => watcherTick(context, chain)),
+        () => watcherTick(context, chain),
       )
-      expect(answered).toBe(true)
-      expect(warnings).toHaveLength(1)
-      expect(methods.filter((m) => m === 'eth_getLogs').length).toBeGreaterThanOrEqual(4)
-      expect(await statuses(invoice.id)).toEqual(['confirmed'])
+      expect(answered).toBe(answers)
+      expect(warnings.filter((w) => w.msg === 'past balance refused; reading logs instead')).toHaveLength(1)
+      // Found once, neither missed nor counted twice across the halves.
+      const { transfers } = await getInvoice(invoice.id)
+      expect(transfers.map((t) => [t.status, t.amount])).toEqual([['confirmed', '16']])
     })
 
     it('reads only logs when HISTORICAL_READS is off', async () => {
@@ -1802,6 +1809,8 @@ describe('AquiPay', () => {
         return reads
       }
       expect(await pastReadsAt(5)).toEqual(['0x0'])
+      expect(await pastReadsAt(1000)).toEqual(['0x0'])
+      expect(await pastReadsAt(1001)).toEqual([toHex(1)])
       expect(await pastReadsAt(2000)).toEqual([toHex(1000)])
     })
 

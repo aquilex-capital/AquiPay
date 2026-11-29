@@ -16,7 +16,7 @@ services:
       retries: 30
 
   anvil:
-    image: ghcr.io/foundry-rs/foundry:stable
+    image: ghcr.io/foundry-rs/foundry:v1.5.1
     entrypoint: ["anvil", "--host", "0.0.0.0"]
     ports:
       - "8545:8545"
@@ -40,4 +40,4 @@ services:
       postgres:
         condition: service_healthy
       anvil:
-        condition: service_started
+        condition: service_healthy
