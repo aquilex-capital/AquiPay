@@ -16,6 +16,7 @@
     "test:coverage": "vitest run --coverage",
     "contracts:build": "docker run --rm -v \"$PWD\":/repo -w /repo --entrypoint forge ghcr.io/foundry-rs/foundry:stable build",
     "contracts:embed": "node scripts/embed-bytecode.ts",
+    "contracts:lint": "docker run --rm -v \"$PWD\":/repo -w /repo --entrypoint sh ghcr.io/foundry-rs/foundry:stable -c 'forge fmt --check && forge lint --deny warnings'",
     "contracts:test": "docker run --rm -v \"$PWD\":/repo -w /repo --entrypoint forge ghcr.io/foundry-rs/foundry:stable test -vv",
     "contracts:coverage": "docker run --rm -v \"$PWD\":/repo -w /repo --entrypoint forge ghcr.io/foundry-rs/foundry:stable coverage --no-match-coverage '(test|script)/'"
   },

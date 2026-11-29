@@ -72,6 +72,7 @@ derives the factory's address from the bytecode in `src/bytecode.ts`, and the
 tests fail until it matches the build.
 
 ```sh
+npm run contracts:lint      # Solidity formatting and lints
 npm run contracts:test      # Solidity unit tests
 npm test                    # unit tests, and end-to-end tests against the local chain and database
 npm run test:coverage       # the same; fails below 100% coverage of src/
@@ -80,6 +81,12 @@ npm run contracts:coverage  # Solidity coverage report
 
 Coverage leaves out `src/main.ts`: the tests run it as a child process, where
 in-process coverage can't see it.
+
+CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs these on every
+pull request: the `test` job runs everything above, with typecheck and the
+coverage gate, and the `container` job builds the image, then migrates and
+serves from it against Postgres. Both must pass before a PR can merge into
+`main`.
 
 ## API
 

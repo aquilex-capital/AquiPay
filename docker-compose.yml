@@ -20,6 +20,11 @@ services:
     entrypoint: ["anvil", "--host", "0.0.0.0"]
     ports:
       - "8545:8545"
+    healthcheck:
+      test: ["CMD", "cast", "block-number"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
 
   app:
     profiles: ["app"]
