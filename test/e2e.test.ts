@@ -933,6 +933,38 @@ describe('AquiPay', () => {
       expect(await statuses(invoice.id)).toEqual(['confirmed'])
     })
 
+    it.each([
+      ['at the first halving', 1],
+      ['after part of the range is searched', 2],
+    ])('reads the logs of the rest when the RPC refuses a past balance %s', async (_, answers) => {
+      const invoice = await createInvoice(`refused-midway-${answers}`)
+      await tick()
+      await pay(invoice.address, '16')
+      await chainClient.mine({ blocks: 30 })
+      const { context, warnings } = recording()
+      // This address's past balances, from the one the search starts at: the
+      // first few answered, the rest refused. Other open invoices read as usual.
+      const ofInvoice = (call: RpcCall) =>
+        usdtCallTo(call) && (call.params[0] as { data?: string }).data!.includes(invoice.address.slice(2).toLowerCase())
+      let answered = 0
+      await withFault(
+        (call) => {
+          if (!ofInvoice(call)) return undefined
+          if (answered < answers) {
+            answered++
+            return undefined
+          }
+          return { error: { code: -32000, message: 'missing trie node' } }
+        },
+        () => watcherTick(context, chain),
+      )
+      expect(answered).toBe(answers)
+      expect(warnings.filter((w) => w.msg === 'past balance refused; reading logs instead')).toHaveLength(1)
+      // Found once, neither missed nor counted twice across the halves.
+      const { transfers } = await getInvoice(invoice.id)
+      expect(transfers.map((t) => [t.status, t.amount])).toEqual([['confirmed', '16']])
+    })
+
     it('reads only logs when HISTORICAL_READS is off', async () => {
       const invoice = await createInvoice('history-off')
       const noHistory: ChainConfig = { ...chain, historicalReads: false }
@@ -1759,20 +1791,27 @@ describe('AquiPay', () => {
         () => setupStatus(withChains(ctx, [{ ...chain, historicalReads: false }])),
       )
       expect(off.chains[0]!.warnings).toEqual([])
-      // On a chain younger than the blocks it looks back, it looks at the first.
+      // It looks a thousand blocks back, or at the first block of a chain younger
+      // than that, whatever the age of the local chain the tests run on.
       // (Answered here, as anvil does not keep the state of every old block.)
-      const pastReads: unknown[] = []
-      const young = await withFault(
-        (call) => {
-          if (call.method === 'eth_blockNumber') return { result: '0x5' }
-          if (call.method !== 'eth_getBalance' || call.params[1] === 'latest') return undefined
-          pastReads.push(call.params[1])
-          return { result: '0x0' }
-        },
-        () => setupStatus(ctx),
-      )
-      expect(pastReads).toEqual(['0x0'])
-      expect(young.chains[0]!.warnings).toEqual([])
+      const pastReadsAt = async (latest: number) => {
+        const reads: unknown[] = []
+        const status = await withFault(
+          (call) => {
+            if (call.method === 'eth_blockNumber') return { result: toHex(latest) }
+            if (call.method !== 'eth_getBalance' || call.params[1] === 'latest') return undefined
+            reads.push(call.params[1])
+            return { result: '0x0' }
+          },
+          () => setupStatus(ctx),
+        )
+        expect(status.chains[0]!.warnings).toEqual([])
+        return reads
+      }
+      expect(await pastReadsAt(5)).toEqual(['0x0'])
+      expect(await pastReadsAt(1000)).toEqual(['0x0'])
+      expect(await pastReadsAt(1001)).toEqual([toHex(1)])
+      expect(await pastReadsAt(2000)).toEqual([toHex(1000)])
     })
 
     it('reports an RPC that is down without the key in its URL', async () => {

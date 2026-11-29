@@ -1,0 +1,80 @@
+# Checks every pull request must pass before it merges into main: the test
+# suite (with its 100% coverage gate) and a production image that starts.
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# pull_request (not pull_request_target): a PR from a fork runs with a
+# read-only token and no secrets.
+permissions:
+  contents: read
+
+# A PR's new push supersedes its last run; every commit on main is tested.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # The same commands as local development (see README).
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      # Before forge: the contracts import OpenZeppelin and forge-std from node_modules.
+      - run: npm ci
+      - name: Start Postgres and anvil
+        run: docker compose up -d --wait postgres anvil
+      - run: npm run contracts:lint
+      - run: npm run contracts:build
+      - run: npm run contracts:test
+      - run: npm run typecheck
+      # Also fails if src/bytecode.ts no longer matches the contracts just built.
+      - run: npm run test:coverage
+
+  # The image is what ships, so it has to start, not just build: migrate and
+  # serve with production dependencies only, against a real database.
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      IMAGE: aquipay:ci
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: ${{ env.IMAGE }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Start Postgres
+        run: docker compose up -d --wait postgres
+      - name: Migrate and serve
+        run: |
+          cat > smoke.env <<'EOF'
+          DATABASE_URL=postgres://aquipay:aquipay@127.0.0.1:54329/aquipay
+          API_KEY=ci-smoke
+          DESTINATION_ADDRESS=0x00000000000000000000000000000000000d3571
+          CHAINS=local
+          USDT_ADDRESS_LOCAL=0x0000000000000000000000000000000000000001
+          RPC_URLS_LOCAL=http://127.0.0.1:8545
+          EOF
+          docker run --rm --network host --env-file smoke.env "$IMAGE" migrate
+          docker run -d --name api --network host --env-file smoke.env "$IMAGE" api
+          for _ in $(seq 30); do
+            curl -fsS http://127.0.0.1:8080/readyz && exit 0
+            sleep 1
+          done
+          docker logs api
+          exit 1

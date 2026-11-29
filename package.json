@@ -14,10 +14,12 @@
     "check": "node --env-file=.env src/main.ts check",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
-    "contracts:build": "docker run --rm -v \"$PWD\":/repo -w /repo --entrypoint forge ghcr.io/foundry-rs/foundry:stable build",
+    "forge": "docker run --rm -u \"$(id -u):$(id -g)\" -e HOME=/tmp -v \"$PWD\":/repo -w /repo --entrypoint forge ghcr.io/foundry-rs/foundry:v1.5.1",
+    "contracts:build": "npm run -s forge -- build",
     "contracts:embed": "node scripts/embed-bytecode.ts",
-    "contracts:test": "docker run --rm -v \"$PWD\":/repo -w /repo --entrypoint forge ghcr.io/foundry-rs/foundry:stable test -vv",
-    "contracts:coverage": "docker run --rm -v \"$PWD\":/repo -w /repo --entrypoint forge ghcr.io/foundry-rs/foundry:stable coverage --no-match-coverage '(test|script)/'"
+    "contracts:lint": "npm run -s forge -- fmt --check && npm run -s forge -- lint --deny warnings",
+    "contracts:test": "npm run -s forge -- test -vv",
+    "contracts:coverage": "npm run -s forge -- coverage --no-match-coverage '(test|script)/'"
   },
   "dependencies": {
     "@fontsource-variable/golos-text": "^5.3.0",

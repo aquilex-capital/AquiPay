@@ -137,7 +137,7 @@ can send it; the key gets no privileges.
 
 ```sh
 docker run --rm -it -v "$PWD":/repo -w /repo \
-  -e DESTINATION=0xYourWallet --entrypoint forge ghcr.io/foundry-rs/foundry:stable \
+  -e DESTINATION=0xYourWallet --entrypoint forge ghcr.io/foundry-rs/foundry:v1.5.1 \
   script contracts/script/Deploy.s.sol --rpc-url <RPC_URL> --private-key <FUNDED_KEY> --broadcast
 ```
 
