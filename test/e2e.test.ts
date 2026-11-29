@@ -12,7 +12,10 @@ import {
   createTestClient,
   createWalletClient,
   encodeFunctionData,
+  getAddress,
   http,
+  pad,
+  parseEther,
   parseGwei,
   parseUnits,
   publicActions,
@@ -21,17 +24,19 @@ import {
   type Address,
   type Hex,
 } from 'viem'
-import { privateKeyToAccount } from 'viem/accounts'
+import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { foundry } from 'viem/chains'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { buildServer } from '../src/api/server.ts'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import { buildServer, STATUS_CACHE_MS } from '../src/api/server.ts'
 import { run } from '../src/app.ts'
 import { loadConfig, type ChainConfig, type Config } from '../src/config.ts'
 import type { Context } from '../src/context.ts'
 import { connect, migrate, type Sql } from '../src/db.ts'
 import { dispatchTick, verifySignature } from '../src/dispatcher.ts'
 import { readAddresses } from '../src/chain.ts'
-import { factoryAbi } from '../src/forwarder.ts'
+import { FACTORY_BYTECODE } from '../src/bytecode.ts'
+import { CREATE2_DEPLOYER, factoryAbi, factoryAddress, factoryDeployData, implementationAddress } from '../src/forwarder.ts'
+import { setupStatus } from '../src/status.ts'
 import { sweepTick, TX_GAS_CAP } from '../src/sweeper.ts'
 import { confirmTransfer, watchHorizonSeconds, watcherTick } from '../src/watcher.ts'
 
@@ -116,9 +121,11 @@ describe('AquiPay', () => {
 
   // AquiPay reaches the chain through this proxy, which counts what it asks
   // for and can answer in the chain's place to stand in for a failing provider.
+  // A chain reached at another path of the proxy is the same anvil, which a
+  // fault can make look like a different chain.
   let proxy: Server
   const rpcCalls: RpcCall[] = []
-  let rpcFault: ((call: RpcCall) => object | undefined) | undefined
+  let rpcFault: ((call: RpcCall, path: string) => object | undefined) | undefined
   /** The RPC methods AquiPay called while `fn` ran. */
   async function rpcMethods(fn: () => Promise<unknown>): Promise<string[]> {
     const start = rpcCalls.length
@@ -126,7 +133,7 @@ describe('AquiPay', () => {
     return rpcCalls.slice(start).map((call) => call.method)
   }
   /** Runs `fn` with `fault` answering the calls it matches. */
-  async function withFault<T>(fault: (call: RpcCall) => object | undefined, fn: () => Promise<T>): Promise<T> {
+  async function withFault<T>(fault: (call: RpcCall, path: string) => object | undefined, fn: () => Promise<T>): Promise<T> {
     rpcFault = fault
     try {
       return await fn()
@@ -137,12 +144,14 @@ describe('AquiPay', () => {
   const usdtCallTo = (call: RpcCall) =>
     call.method === 'eth_call' && (call.params[0] as { to?: string }).to?.toLowerCase() === usdt.toLowerCase()
 
-  /** A context whose warnings and errors are kept, for the paths that only log. */
-  function recording(): { context: Context; warnings: object[]; errors: object[] } {
-    const warnings: object[] = []
-    const errors: object[] = []
-    const log = { info() {}, warn: (obj: object) => warnings.push(obj), error: (obj: object) => errors.push(obj) }
-    return { context: { ...ctx, log }, warnings, errors }
+  type Logged = Record<string, unknown> & { msg?: string }
+  /** A context whose log lines are kept, each with its message as `msg`, for the paths that only log. */
+  function recording(base: Context = ctx): { context: Context; infos: Logged[]; warnings: Logged[]; errors: Logged[] } {
+    const infos: Logged[] = []
+    const warnings: Logged[] = []
+    const errors: Logged[] = []
+    const keep = (into: Logged[]) => (obj: object, msg?: string) => void into.push({ ...obj, msg })
+    return { context: { ...base, log: { info: keep(infos), warn: keep(warnings), error: keep(errors) } }, infos, warnings, errors }
   }
 
   const usdtBalance = (address: Address) =>
@@ -263,7 +272,7 @@ describe('AquiPay', () => {
       req.on('end', async () => {
         const call = JSON.parse(body) as RpcCall
         rpcCalls.push(call)
-        const fault = rpcFault?.(call)
+        const fault = rpcFault?.(call, req.url!)
         const answer = fault
           ? JSON.stringify({ jsonrpc: '2.0', id: call.id, ...fault })
           : await (await fetch(RPC_URL, { method: 'POST', headers: { 'content-type': 'application/json' }, body })).text()
@@ -302,7 +311,7 @@ describe('AquiPay', () => {
 
   describe('database', () => {
     it('applies migrations once and is a no-op afterwards', async () => {
-      const all = ['001_init.sql', '002_credit_event.sql', '003_expiry_and_balances.sql']
+      const all = ['001_init.sql', '002_credit_event.sql', '003_expiry_and_balances.sql', '004_invoice_factory.sql']
       expect(await migrate(ctx.sql)).toEqual(all)
       expect(await migrate(ctx.sql)).toEqual([])
       const names = await ctx.sql`select name from schema_migrations order by name`
@@ -417,7 +426,7 @@ describe('AquiPay', () => {
       ['a wrong key', { authorization: 'Bearer nope' }],
       ['a non-bearer scheme', { authorization: `Basic ${API_KEY}x` }],
     ])('rejects %s on every /v1 route', async (_name, headers) => {
-      for (const url of ['/v1/invoices', '/v1/transfers', `/v1/invoices/${randomUUID()}`]) {
+      for (const url of ['/v1/invoices', '/v1/transfers', `/v1/invoices/${randomUUID()}`, '/v1/status']) {
         const response = await app.inject({ url, headers })
         expect(response.statusCode).toBe(401)
         expect(response.json()).toEqual({ error: 'unauthorized' })
@@ -573,6 +582,11 @@ describe('AquiPay', () => {
   })
 
   describe('addresses', () => {
+    it('embeds the factory bytecode that contracts/src compiles to', () => {
+      // Run `npm run contracts:embed` after changing the contracts, or the factory's address is not theirs.
+      expect(FACTORY_BYTECODE).toBe(artifact('ForwarderFactory').bytecode)
+    })
+
     it('predicts the same addresses as the contract', async () => {
       const implementation = await chainClient.readContract({
         address: ctx.config.factory,
@@ -1446,6 +1460,511 @@ describe('AquiPay', () => {
     })
   })
 
+  // A new install is given only the wallet to sweep to. Nothing is deployed
+  // until the first sweep, which deploys the factory.
+  describe('setup', () => {
+    const newWallet = () => privateKeyToAccount(generatePrivateKey()).address
+    const proxyUrl = (path: string) => `http://127.0.0.1:${(proxy.address() as AddressInfo).port}${path}`
+    /** The local chain as if it were another one, reached at `path` on the proxy, which faults can tell apart. */
+    const otherChain = (path: string): ChainConfig => ({ ...chain, key: `local${path.replace('/', '-')}`, rpcUrls: [proxyUrl(path)] })
+    const apis: ReturnType<typeof buildServer>[] = []
+
+    /** An install for a wallet nobody has deployed a factory for, as every new one starts out. */
+    function freshInstall(overrides: Partial<Config> = {}) {
+      const destination = newWallet()
+      const factory = factoryAddress(destination)
+      const context = withConfig({ destination, factory, implementation: implementationAddress(factory), ...overrides })
+      const api = buildServer(context)
+      apis.push(api)
+      return { context, destination, factory, api }
+    }
+    /** A payment the watcher has confirmed and is done with, so the next sweep takes it. */
+    async function paidInvoice(api: ReturnType<typeof buildServer>, amount: string): Promise<InvoiceJson> {
+      const response = await api.inject({ method: 'POST', url: '/v1/invoices', headers: AUTH, payload: { reference: 'setup' } })
+      const invoice = response.json() as InvoiceJson
+      await pay(invoice.address, amount)
+      await settle()
+      await finish(invoice.id)
+      return invoice
+    }
+    const withChains = (context: Context, chains: ChainConfig[]): Context => ({ ...context, config: { ...context.config, chains } })
+    const codeAt = (address: Address) => chainClient.getCode({ address })
+    /** eth_getCode for `address`, or eth_call to it, from `call`. */
+    const asks = (call: RpcCall, method: string, address: Address) =>
+      call.method === method &&
+      (method === 'eth_getCode' ? (call.params[0] as string) : (call.params[0] as { to?: string }).to)?.toLowerCase() ===
+        address.toLowerCase()
+    /** Answers for a factory deployed at `path` that sweeps to `destination`. */
+    const deployedThere = (path: string, factory: Address, destination: Address) => (call: RpcCall, at: string) => {
+      if (at !== path) return undefined
+      if (asks(call, 'eth_getCode', factory)) return { result: '0x6080' }
+      if (asks(call, 'eth_call', factory)) return { result: pad(destination.toLowerCase() as Hex) }
+      return undefined
+    }
+
+    beforeAll(async () => {
+      // The tests before leave open invoices and unswept payments of the main
+      // factory, which an install with any other factory rightly reports.
+      // Each test here cleans up after itself instead.
+      await ctx.sql`update invoices set expires_at = now() - interval '30 days' where expires_at > now() - interval '30 days'`
+      await ctx.sql`update transfers set swept_at = now() where status = 'confirmed' and swept_at is null`
+    })
+
+    afterAll(async () => {
+      await Promise.all(apis.map((api) => api.close()))
+    })
+
+    it('reports a working install as ready', async () => {
+      const status = await setupStatus(ctx)
+      expect(status).toMatchObject({ ok: true, destination: null, factory: ctx.config.factory, problems: [] })
+      expect(status.chains).toEqual([
+        expect.objectContaining({
+          chain: 'local',
+          chain_id: 31337,
+          problems: [],
+          warnings: [],
+          factory: { deployed: true, destination: getAddress(DESTINATION) },
+          destination: getAddress(DESTINATION),
+          destination_is_contract: false,
+          sweeper: expect.objectContaining({ address: privateKeyToAccount(SWEEPER_KEY).address }),
+        }),
+      ])
+    })
+
+    it('counts what waits for a sweep, and the transfers parked from it', async () => {
+      const unswept = async () => {
+        const [status] = (await setupStatus(ctx)).chains
+        return { amount: Number(status!.unswept), warnings: status!.warnings }
+      }
+      const before = await unswept()
+      const invoice = await createInvoice('waiting')
+      await pay(invoice.address, '12.5')
+      await settle()
+      expect((await unswept()).amount).toBeCloseTo(before.amount + 12.5)
+
+      await ctx.sql`update transfers set sweep_error = 'flush failed in 0x0' where invoice_id = ${invoice.id}`
+      expect(await unswept()).toEqual({ amount: before.amount, warnings: [expect.stringMatching(/^1 transfers are parked/)] })
+      await ctx.sql`update transfers set sweep_error = null where invoice_id = ${invoice.id}`
+      await finish(invoice.id)
+      await sweepTick(ctx, chain)
+    })
+
+    it('takes payments before anything is deployed, and deploys the factory once the sweeper has gas', async () => {
+      const sweeperKey = generatePrivateKey()
+      const sweeper = privateKeyToAccount(sweeperKey)
+      const { context, destination, factory, api } = freshInstall({ sweeperPrivateKey: sweeperKey })
+      const invoice = await paidInvoice(api, '12')
+      expect(await codeAt(factory)).toBeUndefined()
+      expect(await statuses(invoice.id)).toEqual(['confirmed'])
+
+      // Ready, with one thing left to do: send the sweeper gas, enough for the deployment too.
+      const before = await setupStatus(context)
+      expect(before).toMatchObject({ ok: true, destination, factory, problems: [] })
+      const [local] = before.chains
+      expect(local).toMatchObject({
+        problems: [],
+        factory: { deployed: false, destination: null },
+        destination,
+        destination_is_contract: false,
+        sweeper: { address: sweeper.address, balance: '0' },
+      })
+      expect(local!.warnings).toEqual([expect.stringContaining(`ETH to the sweeper, ${sweeper.address}, for its gas`)])
+      const batchOnly = BigInt(ctx.config.sweepBatchSize) * ctx.config.sweepFlushGas * (await chainClient.getGasPrice())
+      expect(parseEther(local!.sweeper!.needed)).toBeGreaterThan(batchOnly)
+
+      // Without gas the sweep waits, and says what it is waiting for.
+      const unfunded = recording(context)
+      expect(await sweepTick(unfunded.context, chain)).toBeUndefined()
+      expect(unfunded.warnings).toEqual([
+        expect.objectContaining({ chain: 'local', sweeper: sweeper.address, balance: '0', msg: 'sweeper needs ETH for gas; sweep postponed' }),
+      ])
+      expect(unfunded.errors).toEqual([])
+      expect(await codeAt(factory)).toBeUndefined()
+      expect(await usdtBalance(invoice.address)).toBe(parseUnits('12', 6))
+
+      // The one thing the operator does on a chain.
+      await chainClient.setBalance({ address: sweeper.address, value: parseEther(local!.sweeper!.needed) })
+      expect((await setupStatus(context)).chains[0]!.warnings).toEqual([])
+      const funded = recording(context)
+      const sweepTx = await sweepTick(funded.context, chain)
+      expect(sweepTx).toMatch(/^0x[0-9a-f]{64}$/)
+      expect(funded.infos.filter((line) => line.msg === 'factory deployed')).toEqual([
+        expect.objectContaining({ chain: 'local', factory, destination }),
+      ])
+      expect(await codeAt(factory)).toBeDefined()
+      expect(await chainClient.readContract({ address: factory, abi: factoryAbi, functionName: 'destination' })).toBe(destination)
+      expect(await usdtBalance(destination)).toBe(parseUnits('12', 6))
+      expect((await getInvoice(invoice.id)).transfers[0]).toMatchObject({ swept_tx_hash: sweepTx })
+
+      // Deployed once: the next sweep only sweeps.
+      const second = await paidInvoice(api, '10')
+      const later = recording(context)
+      expect(await sweepTick(later.context, chain)).toBeDefined()
+      expect(later.infos.map((line) => line.msg)).not.toContain('factory deployed')
+      expect(await usdtBalance(second.address)).toBe(0n)
+      expect(await usdtBalance(destination)).toBe(parseUnits('22', 6))
+      expect((await setupStatus(context)).chains[0]).toMatchObject({ problems: [], factory: { deployed: true, destination } })
+    })
+
+    it('postpones a sweep the sweeper cannot pay for where the factory is there already', async () => {
+      const invoice = await createInvoice('unfunded-sweep')
+      await pay(invoice.address, '10')
+      await settle()
+      await finish(invoice.id)
+      const unfunded = recording(withConfig({ sweeperPrivateKey: generatePrivateKey() }))
+      expect(await sweepTick(unfunded.context, chain)).toBeUndefined()
+      expect(unfunded.warnings).toEqual([expect.objectContaining({ balance: '0', msg: 'sweeper needs ETH for gas; sweep postponed' })])
+      expect(await usdtBalance(invoice.address)).toBe(parseUnits('10', 6))
+      expect((await getInvoice(invoice.id)).transfers[0]!.swept_at).toBeNull()
+      expect(await sweepTick(ctx, chain)).toBeDefined()
+    })
+
+    it('makes the factory the deploy script makes, so either can come first', async () => {
+      const { context, destination, factory, api } = freshInstall()
+      // As `forge script contracts/script/Deploy.s.sol` broadcasts it, through the same deployer.
+      await mined(await deployer.sendTransaction({ to: CREATE2_DEPLOYER, data: factoryDeployData(destination) }))
+      expect(await codeAt(factory)).toBeDefined()
+      await paidInvoice(api, '10')
+      const { context: logged, infos } = recording(context)
+      expect(await sweepTick(logged, chain)).toBeDefined()
+      expect(infos.map((line) => line.msg)).not.toContain('factory deployed')
+      expect(await usdtBalance(destination)).toBe(parseUnits('10', 6))
+    })
+
+    it('leaves the invoices of another factory alone rather than mark them swept', async () => {
+      // As after DESTINATION_ADDRESS is changed: the invoices made before are the old factory's.
+      const old = freshInstall()
+      const invoice = await paidInvoice(old.api, '10')
+      const current = freshInstall()
+      await paidInvoice(current.api, '10')
+      expect(await sweepTick(current.context, chain)).toBeDefined()
+
+      // Given the old salts, the new factory would flush empty addresses of its own and report success.
+      expect(await usdtBalance(invoice.address)).toBe(parseUnits('10', 6))
+      expect((await getInvoice(invoice.id)).transfers[0]).toMatchObject({ swept_at: null, swept_tx_hash: null })
+      const status = await setupStatus(current.context)
+      expect(status.ok).toBe(false)
+      expect(status.problems).toEqual([
+        `Invoices were made with the factory at ${old.factory}, which the sweeper no longer sweeps: set DESTINATION_ADDRESS back to the wallet it was made for. To change wallets, call proposeDestination`,
+      ])
+
+      // Set back, the old factory sweeps them.
+      expect(await sweepTick(old.context, chain)).toBeDefined()
+      expect(await usdtBalance(old.destination)).toBe(parseUnits('10', 6))
+      expect((await setupStatus(current.context)).problems).toEqual([])
+    })
+
+    it('will not deploy for the original wallet once another chain has handed its factory over', async () => {
+      const { context, destination, factory, api } = freshInstall()
+      const handedOver = otherChain('/handed-over')
+      const twoChains = withChains(context, [chain, handedOver])
+      const invoice = await paidInvoice(api, '10')
+      const moved = newWallet()
+
+      await withFault(deployedThere('/handed-over', factory, moved), async () => {
+        await expect(sweepTick(twoChains, chain)).rejects.toThrow(
+          `The factory on local-handed-over now sweeps to ${moved}; a new one on local would sweep to ${destination}`,
+        )
+        const status = await setupStatus(twoChains)
+        expect(status.ok).toBe(false)
+        expect(status.chains[0]!.problems).toEqual([
+          `The factory on local-handed-over sweeps to ${moved}, so the sweeper will not deploy one here for ${destination}; deploy it and hand it over by hand`,
+        ])
+        expect(status.chains[1]).toMatchObject({ problems: [], factory: { deployed: true, destination: moved }, destination: moved })
+      })
+      expect(await codeAt(factory)).toBeUndefined()
+      expect(await usdtBalance(invoice.address)).toBe(parseUnits('10', 6))
+
+      // Where the other chain's factory still sweeps to the original wallet, it goes ahead.
+      await withFault(deployedThere('/handed-over', factory, destination), async () => {
+        expect(await sweepTick(twoChains, chain)).toBeDefined()
+      })
+      expect(await usdtBalance(destination)).toBe(parseUnits('10', 6))
+    })
+
+    it('warns when the factories sweep to different wallets', async () => {
+      const moved = newWallet()
+      const status = await withFault(deployedThere('/moved', ctx.config.factory, moved), () =>
+        setupStatus(withChains(ctx, [chain, otherChain('/moved')])),
+      )
+      const warning = `The factories sweep to different wallets: ${getAddress(DESTINATION)}, ${moved}`
+      expect(status.chains.map((c) => c.warnings)).toEqual([[warning], [warning]])
+      expect(status.ok).toBe(true)
+    })
+
+    it('refuses a wallet that is a contract on some chains but not on others', async () => {
+      // A Safe deployed on one chain only: on the others its address is code nobody has deployed.
+      const { context, destination } = freshInstall()
+      const status = await withFault(
+        (call, path) => (path === '/safe' && asks(call, 'eth_getCode', destination) ? { result: '0x6080' } : undefined),
+        () => setupStatus(withChains(context, [chain, otherChain('/safe')])),
+      )
+      expect(status.ok).toBe(false)
+      expect(status.chains.map((c) => [c.destination_is_contract, c.problems])).toEqual([
+        [false, [`${destination} is a contract on local-safe but has no code here; if it is a Safe, deploy it on this chain first`]],
+        [true, []],
+      ])
+    })
+
+    it.each([
+      ['an RPC for another chain', (call: RpcCall) => (call.method === 'eth_chainId' ? { result: '0x1' } : undefined), 'The RPC is for chain 1, not Local (anvil) (31337)'],
+      [
+        'no CREATE2 deployer',
+        (call: RpcCall) => (asks(call, 'eth_getCode', CREATE2_DEPLOYER) ? { result: '0x' } : undefined),
+        `No CREATE2 deployer at ${CREATE2_DEPLOYER}, so the sweeper cannot deploy the factory here`,
+      ],
+    ])('finds %s', async (_name, fault, problem) => {
+      const { context } = freshInstall()
+      const status = await withFault(fault, () => setupStatus(context))
+      expect(status.ok).toBe(false)
+      expect(status.chains[0]!.problems).toEqual([problem])
+    })
+
+    it('finds no token or Multicall3 where it looks for them', async () => {
+      const elsewhere = { ...chain, key: 'local-empty', usdt: newWallet(), multicall3: newWallet() }
+      const [status] = (await setupStatus(withChains(ctx, [elsewhere]))).chains
+      expect(status!.problems).toEqual([`No USDT contract at ${elsewhere.usdt}`, `No Multicall3 at ${elsewhere.multicall3}`])
+    })
+
+    it('finds a factory nobody deployed and nobody can', async () => {
+      // FORWARDER_FACTORY_ADDRESS alone: there is no destination to deploy it for.
+      const missing = newWallet()
+      const legacy = withConfig({ destination: undefined, factory: missing, implementation: implementationAddress(missing) })
+      const status = await setupStatus(legacy)
+      expect(status.chains[0]).toMatchObject({
+        problems: [`No ForwarderFactory at ${missing}; deploy it, or set DESTINATION_ADDRESS for the sweeper to`],
+        destination: null,
+        destination_is_contract: null,
+      })
+
+      // And the sweeper says so rather than sweep through nothing.
+      const api = buildServer(legacy)
+      apis.push(api)
+      const invoice = await paidInvoice(api, '10')
+      await expect(sweepTick(legacy, chain)).rejects.toThrow(`No ForwarderFactory at ${missing} on local`)
+      expect(await usdtBalance(invoice.address)).toBe(parseUnits('10', 6))
+      await ctx.sql`delete from transfers where invoice_id = ${invoice.id}`
+    })
+
+    it('warns when the RPC refuses reads at past blocks', async () => {
+      const status = await withFault(
+        (call) => (call.method === 'eth_getBalance' && call.params[1] !== 'latest' ? { error: { code: -32000, message: 'missing trie node' } } : undefined),
+        () => setupStatus(ctx),
+      )
+      expect(status.chains[0]!.warnings).toEqual(['The RPC refuses reads at past blocks; set HISTORICAL_READS_LOCAL=false'])
+      expect(status.ok).toBe(true)
+      // Not asked at all when they are off.
+      const off = await withFault(
+        (call) => (call.method === 'eth_getBalance' && call.params[1] !== 'latest' ? { error: { code: -32000, message: 'missing trie node' } } : undefined),
+        () => setupStatus(withChains(ctx, [{ ...chain, historicalReads: false }])),
+      )
+      expect(off.chains[0]!.warnings).toEqual([])
+      // On a chain younger than the blocks it looks back, it looks at the first.
+      // (Answered here, as anvil does not keep the state of every old block.)
+      const pastReads: unknown[] = []
+      const young = await withFault(
+        (call) => {
+          if (call.method === 'eth_blockNumber') return { result: '0x5' }
+          if (call.method !== 'eth_getBalance' || call.params[1] === 'latest') return undefined
+          pastReads.push(call.params[1])
+          return { result: '0x0' }
+        },
+        () => setupStatus(ctx),
+      )
+      expect(pastReads).toEqual(['0x0'])
+      expect(young.chains[0]!.warnings).toEqual([])
+    })
+
+    it('reports an RPC that is down without the key in its URL', async () => {
+      const secret = 'alchemy-key-do-not-leak'
+      const down = withChains(ctx, [{ ...chain, key: 'local-down', rpcUrls: [`http://127.0.0.1:1/v2/${secret}`] }])
+      const status = await setupStatus(down)
+      expect(status.chains[0]!.problems).toEqual(['The RPC failed: HTTP request failed.'])
+      const api = buildServer(down)
+      apis.push(api)
+      const response = await api.inject({ url: '/v1/status', headers: AUTH })
+      expect(response.statusCode).toBe(200)
+      expect(response.body).toContain('The RPC failed')
+      expect(response.body).not.toContain(secret)
+    })
+
+    it('serves the status to the merchant API, without the sweeper key', async () => {
+      const response = await app.inject({ url: '/v1/status', headers: AUTH })
+      expect(response.statusCode).toBe(200)
+      const body = response.json()
+      expect(body).toMatchObject({ ok: true, factory: ctx.config.factory, chains: [{ chain: 'local', problems: [] }] })
+      expect(response.body).toContain(privateKeyToAccount(SWEEPER_KEY).address)
+      expect(response.body.toLowerCase()).not.toContain(SWEEPER_KEY.slice(2).toLowerCase())
+    })
+
+    it('omits the sweeper where its key is not given, as on an API pod', async () => {
+      const status = await setupStatus(withConfig({ sweeperPrivateKey: undefined }))
+      expect(status.chains[0]).toMatchObject({ sweeper: null, problems: [], warnings: [] })
+    })
+
+    it('the check role passes an install that is ready, and fails one that is not', async () => {
+      const ready = recording(freshInstall().context)
+      await run('check', ready.context, new AbortController().signal)
+      expect(ready.infos[0]!.msg).toBe(`payments are swept to ${ready.context.config.destination}: make sure that is your wallet`)
+      expect(ready.infos.at(-1)!.msg).toBe('setup check passed')
+      // The sweeper is funded, but the factory is still to come.
+      expect(ready.infos[1]).toMatchObject({ chain: 'local', factory: { deployed: false } })
+
+      const legacy = recording()
+      await run('check', legacy.context, new AbortController().signal)
+      expect(legacy.infos[0]!.msg).toBe(`payments are swept by the factory at ${ctx.config.factory}`)
+
+      const broken = recording(withConfig({ destination: undefined, factory: newWallet() }))
+      await expect(run('check', broken.context, new AbortController().signal)).rejects.toThrow('setup check found problems')
+      expect(broken.errors).toEqual([expect.objectContaining({ chain: 'local', msg: expect.stringMatching(/^No ForwarderFactory at/) })])
+
+      const unfunded = recording(freshInstall({ sweeperPrivateKey: generatePrivateKey() }).context)
+      await run('check', unfunded.context, new AbortController().signal)
+      expect(unfunded.warnings).toEqual([expect.objectContaining({ chain: 'local', msg: expect.stringContaining('for its gas') })])
+    })
+
+    it('the check role reports problems that are no one chain’s', async () => {
+      const old = freshInstall()
+      const invoice = await createInvoiceWith(old.api)
+      const current = recording(freshInstall().context)
+      await expect(run('check', current.context, new AbortController().signal)).rejects.toThrow('setup check found problems')
+      expect(current.errors).toEqual([expect.objectContaining({ msg: expect.stringContaining(`the factory at ${old.factory}`) })])
+      await expire(invoice.id, watchHorizonSeconds(ctx.config) + 60)
+    })
+
+    it('fails the pass when the deployment leaves no code, and deploys on the next', async () => {
+      const { context, factory, api } = freshInstall()
+      const invoice = await paidInvoice(api, '10')
+      await withFault(
+        (call) => (asks(call, 'eth_getCode', factory) ? { result: '0x' } : undefined),
+        () => expect(sweepTick(context, chain)).rejects.toThrow(/^factory deployment 0x[0-9a-f]{64} left no code at/),
+      )
+      expect(await sweepTick(context, chain)).toBeDefined()
+      expect(await usdtBalance(invoice.address)).toBe(0n)
+    })
+
+    // Invoices from before migration 004 do not say whose they are.
+    const forget = (invoiceId: string) => ctx.sql`update invoices set factory = null where id = ${invoiceId}`
+
+    it('adopts an older invoice whose address is its factory’s, and sweeps it', async () => {
+      const invoice = await createInvoice('older-ours')
+      await pay(invoice.address, '10')
+      await settle()
+      await finish(invoice.id)
+      await forget(invoice.id)
+      expect((await setupStatus(ctx)).problems).toEqual([])
+      expect(await sweepTick(ctx, chain)).toBeDefined()
+      expect(await usdtBalance(invoice.address)).toBe(0n)
+      const [row] = await ctx.sql`select factory from invoices where id = ${invoice.id}`
+      expect(row!.factory).toBe(ctx.config.factory.toLowerCase())
+    })
+
+    it('leaves an older invoice of another factory alone, and reports it', async () => {
+      // As after an upgrade that also changed the factory: the old invoices are the old one's.
+      const old = freshInstall()
+      const invoice = await paidInvoice(old.api, '10')
+      await forget(invoice.id)
+      const current = freshInstall()
+      await paidInvoice(current.api, '10')
+
+      expect((await setupStatus(current.context)).problems).toEqual([
+        `Invoices made before this release belong to a factory other than ${current.factory}, which the sweeper leaves alone: set DESTINATION_ADDRESS or FORWARDER_FACTORY_ADDRESS back to what it was. To change wallets, call proposeDestination`,
+      ])
+      expect(await sweepTick(current.context, chain)).toBeDefined()
+      expect(await usdtBalance(invoice.address)).toBe(parseUnits('10', 6))
+      expect((await getInvoice(invoice.id)).transfers[0]).toMatchObject({ swept_at: null, swept_tx_hash: null })
+      const [row] = await ctx.sql`select factory from invoices where id = ${invoice.id}`
+      expect(row!.factory).toBeNull()
+
+      // Set back, the old factory adopts and sweeps it.
+      expect(await sweepTick(old.context, chain)).toBeDefined()
+      expect(await usdtBalance(old.destination)).toBe(parseUnits('10', 6))
+      expect((await setupStatus(current.context)).problems).toEqual([])
+    })
+
+    it('will not send a deployment where there is no CREATE2 deployer to receive it', async () => {
+      const { context, factory, api } = freshInstall()
+      await paidInvoice(api, '10')
+      const sent = await withFault(
+        (call) => (asks(call, 'eth_getCode', CREATE2_DEPLOYER) ? { result: '0x' } : undefined),
+        () =>
+          rpcMethods(() => expect(sweepTick(context, chain)).rejects.toThrow(`No CREATE2 deployer at ${CREATE2_DEPLOYER} on local`)),
+      )
+      expect(sent).not.toContain('eth_sendRawTransaction')
+      expect(await codeAt(factory)).toBeUndefined()
+      expect(await sweepTick(context, chain)).toBeDefined()
+    })
+
+    it('asks for enough gas for a full batch, and a full batch goes through on it', async () => {
+      const sweeperKey = generatePrivateKey()
+      const sweeper = privateKeyToAccount(sweeperKey).address
+      const context = withConfig({ sweeperPrivateKey: sweeperKey, sweepBatchSize: 3 })
+      const invoices = []
+      for (const amount of ['10', '11', '12']) {
+        const invoice = await createInvoice(`full-batch-${amount}`)
+        await pay(invoice.address, amount)
+        invoices.push(invoice)
+      }
+      await settle()
+      for (const invoice of invoices) await finish(invoice.id)
+
+      const { needed } = (await setupStatus(context)).chains[0]!.sweeper!
+      await chainClient.setBalance({ address: sweeper, value: parseEther(needed) })
+      const { context: logged, warnings } = recording(context)
+      expect(await sweepTick(logged, chain)).toBeDefined()
+      expect(warnings).toEqual([])
+      for (const invoice of invoices) expect(await usdtBalance(invoice.address)).toBe(0n)
+    })
+
+    it('reports a database not migrated yet, rather than fail on it', async () => {
+      const admin = postgres(`${PG_URL}/postgres`, { onnotice: () => {} })
+      await admin.unsafe(`drop database if exists ${TEST_DB}_empty with (force)`)
+      await admin.unsafe(`create database ${TEST_DB}_empty`)
+      const empty = connect(`${PG_URL}/${TEST_DB}_empty`)
+      try {
+        const all = '001_init.sql, 002_credit_event.sql, 003_expiry_and_balances.sql, 004_invoice_factory.sql'
+        expect(await setupStatus({ ...ctx, sql: empty })).toMatchObject({
+          ok: false,
+          problems: [`The database is missing migrations ${all}; run the migrate role first`],
+          chains: [],
+        })
+        // Nor does the check make the table that records them.
+        const [{ recorded }] = (await empty`select to_regclass('schema_migrations') is not null as recorded`) as [{ recorded: boolean }]
+        expect(recorded).toBe(false)
+        await migrate(empty)
+        expect((await setupStatus({ ...ctx, sql: empty })).problems).toEqual([])
+      } finally {
+        await empty.end()
+        await admin.unsafe(`drop database ${TEST_DB}_empty with (force)`)
+        await admin.end()
+      }
+    })
+
+    it('reports a chain with no RPC URL as such', async () => {
+      const [status] = (await setupStatus(withChains(ctx, [{ ...chain, key: 'local-unset', rpcUrls: [] }]))).chains
+      expect(status!.problems).toEqual(['The RPC failed: No RPC URLs configured for local-unset; set RPC_URLS_LOCAL-UNSET'])
+    })
+
+    it('serves one status report to repeated requests for a while', async () => {
+      const api = buildServer(ctx)
+      apis.push(api)
+      const get = () => api.inject({ url: '/v1/status', headers: AUTH })
+      expect((await rpcMethods(get)).length).toBeGreaterThan(0)
+      expect(await rpcMethods(get)).toEqual([])
+      vi.useFakeTimers({ toFake: ['Date'] })
+      try {
+        vi.setSystemTime(Date.now() + STATUS_CACHE_MS)
+        expect((await rpcMethods(get)).length).toBeGreaterThan(0)
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    async function createInvoiceWith(api: ReturnType<typeof buildServer>): Promise<InvoiceJson> {
+      return (await api.inject({ method: 'POST', url: '/v1/invoices', headers: AUTH, payload: { reference: 'setup' } })).json()
+    }
+  })
+
   describe('process roles', () => {
     it('migrate applies migrations and returns', async () => {
       await run('migrate', ctx, new AbortController().signal)
@@ -1530,7 +2049,7 @@ describe('AquiPay', () => {
     it('rejects an unknown role with a usage message', async () => {
       const { code, output } = await start(['bogus']).exited
       expect(code).toBe(2)
-      expect(output).toContain('Usage: main <api|watcher|dispatcher|sweeper|migrate|all>')
+      expect(output).toContain('Usage: main <api|watcher|dispatcher|sweeper|migrate|check|all>')
     })
 
     it('exits with an error when configuration is missing', async () => {

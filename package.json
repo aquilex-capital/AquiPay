@@ -11,9 +11,11 @@
     "typecheck": "tsc --noEmit",
     "dev": "node --env-file=.env src/main.ts all",
     "migrate": "node --env-file=.env src/main.ts migrate",
+    "check": "node --env-file=.env src/main.ts check",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
     "contracts:build": "docker run --rm -v \"$PWD\":/repo -w /repo --entrypoint forge ghcr.io/foundry-rs/foundry:stable build",
+    "contracts:embed": "node scripts/embed-bytecode.ts",
     "contracts:test": "docker run --rm -v \"$PWD\":/repo -w /repo --entrypoint forge ghcr.io/foundry-rs/foundry:stable test -vv",
     "contracts:coverage": "docker run --rm -v \"$PWD\":/repo -w /repo --entrypoint forge ghcr.io/foundry-rs/foundry:stable coverage --no-match-coverage '(test|script)/'"
   },

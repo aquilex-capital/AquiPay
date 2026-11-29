@@ -4,6 +4,7 @@ import { getAddress } from 'viem'
 import { z } from 'zod'
 import type { Context } from '../context.ts'
 import { forwarderAddress, invoiceSalt } from '../forwarder.ts'
+import { setupStatus, type SetupStatus } from '../status.ts'
 import { trimAmount } from '../watcher.ts'
 import { fonts } from './assets.ts'
 import { renderCheckout, renderNotFound } from './checkout.ts'
@@ -26,6 +27,8 @@ const listTransfersQuery = z.object({
 })
 
 const uuidParam = z.object({ id: z.uuid() })
+
+export const STATUS_CACHE_MS = 30_000
 
 interface InvoiceRow {
   id: string
@@ -131,8 +134,8 @@ export function buildServer(ctx: Context): FastifyInstance {
       const salt = invoiceSalt(id)
       const address = forwarderAddress(config.factory, config.implementation, salt).toLowerCase()
       const [row] = await sql<InvoiceRow[]>`
-        insert into invoices (id, reference, metadata, salt, address, expires_at)
-        values (${id}, ${body.reference}, ${sql.json(body.metadata as never)}, ${salt}, ${address},
+        insert into invoices (id, reference, metadata, salt, address, factory, expires_at)
+        values (${id}, ${body.reference}, ${sql.json(body.metadata as never)}, ${salt}, ${address}, ${config.factory.toLowerCase()},
                 now() + make_interval(secs => ${config.invoiceTtlSeconds}))
         returning id, reference, metadata, address, created_at, expires_at`
       return reply.code(201).send(presentInvoice(row!))
@@ -153,6 +156,17 @@ export function buildServer(ctx: Context): FastifyInstance {
         select id, reference, metadata, address, created_at, expires_at from invoices where id = ${id}`
       if (!row) return reply.code(404).send({ error: 'not_found' })
       return presentInvoice(row, await transfersOf(id))
+    })
+
+    // What is set up on each chain and what is left to do, as the check role
+    // reports it. It takes several RPC calls a chain, so a dashboard polling
+    // it shares one report every STATUS_CACHE_MS.
+    let lastStatus: { at: number; status: SetupStatus } | undefined
+    api.get('/v1/status', async () => {
+      if (lastStatus && Date.now() - lastStatus.at < STATUS_CACHE_MS) return lastStatus.status
+      const status = await setupStatus(ctx)
+      lastStatus = { at: Date.now(), status }
+      return status
     })
 
     // E.g. ?status=confirmed&credited=false lists payments below the minimum.

@@ -1,14 +1,25 @@
 // Tests that need neither a chain nor a database.
-import { parseGwei } from 'viem'
+import { concatHex, getAddress, getContractAddress, keccak256, pad, parseGwei, slice, toHex, zeroAddress, type Hex } from 'viem'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { renderCheckout, renderNotFound } from '../src/api/checkout.ts'
 import { isRole, loop } from '../src/app.ts'
+import { FACTORY_BYTECODE } from '../src/bytecode.ts'
 import { loadConfig, MULTICALL3 } from '../src/config.ts'
 import { rpcTransport, type Context } from '../src/context.ts'
 import { signPayload, verifySignature } from '../src/dispatcher.ts'
-import { forwarderAddress, implementationAddress, invoiceSalt } from '../src/forwarder.ts'
+import {
+  CREATE2_DEPLOYER,
+  factoryAddress,
+  factoryDeployData,
+  forwarderAddress,
+  implementationAddress,
+  invoiceSalt,
+} from '../src/forwarder.ts'
+import { fullSweepGas, TX_GAS_CAP } from '../src/sweeper.ts'
 import { trimAmount } from '../src/watcher.ts'
 
+// The factory for this destination, as the deploy script makes it.
+const DESTINATION = getAddress('0x00000000000000000000000000000000000d3571')
 const FACTORY = '0x8b12bEfA9826d5c2295256d1DB89c4b36ED3E90d'
 const BASE_ENV = {
   DATABASE_URL: 'postgres://localhost/aquipay',
@@ -180,7 +191,7 @@ describe('loadConfig', () => {
   it.each([
     [{ DATABASE_URL: undefined }, 'Missing required environment variable DATABASE_URL'],
     [{ CHAINS: undefined }, 'Missing required environment variable CHAINS'],
-    [{ FORWARDER_FACTORY_ADDRESS: undefined }, 'Missing required environment variable FORWARDER_FACTORY_ADDRESS'],
+    [{ FORWARDER_FACTORY_ADDRESS: undefined }, 'Missing required environment variable DESTINATION_ADDRESS'],
     [{ FORWARDER_FACTORY_ADDRESS: '0x1234' }, 'FORWARDER_FACTORY_ADDRESS is not a valid address'],
     [{ CHAINS: 'arbitrum,tron' }, 'Unknown chain "tron"'],
     [{ PORT: '0' }, 'PORT must be a positive integer'],
@@ -201,9 +212,60 @@ describe('loadConfig', () => {
   ])('rejects %j', (override, message) => {
     expect(() => loadConfig({ ...BASE_ENV, ...override })).toThrow(message)
   })
+
+  describe('DESTINATION_ADDRESS', () => {
+    const env = { DATABASE_URL: BASE_ENV.DATABASE_URL, CHAINS: 'arbitrum', DESTINATION_ADDRESS: DESTINATION }
+
+    it('is all it takes: the factory address follows from it', () => {
+      const config = loadConfig(env)
+      expect(config).toMatchObject({ destination: DESTINATION, factory: FACTORY, implementation: implementationAddress(FACTORY) })
+      // A factory deployed some other way has no destination to deploy for.
+      expect(loadConfig(BASE_ENV).destination).toBeUndefined()
+    })
+
+    it('accepts FORWARDER_FACTORY_ADDRESS alongside it only when the two agree', () => {
+      expect(loadConfig({ ...env, FORWARDER_FACTORY_ADDRESS: FACTORY.toLowerCase() }).factory).toBe(FACTORY)
+      expect(() => loadConfig({ ...env, FORWARDER_FACTORY_ADDRESS: '0x5FbDB2315678afecb367f032d93F642f64180aa3' })).toThrow(
+        `FORWARDER_FACTORY_ADDRESS is not the factory for DESTINATION_ADDRESS, which is ${FACTORY}`,
+      )
+    })
+
+    // One whose checksum has letters in both cases.
+    const wallet = '0x90F79bf6EB2c4f870365E785982E1f101E93b906'
+
+    it.each([
+      ['without its checksum', wallet.toLowerCase()],
+      ['with a wrong checksum', wallet.replace('F79', 'f79')],
+      ['with a typo', wallet.replace('b906', 'b907')],
+      ['cut short', wallet.slice(0, -1)],
+      ['not an address at all', 'my-wallet'],
+    ])('is refused %s, as a typo there sends every payment astray', (_name, value) => {
+      expect(loadConfig({ ...env, DESTINATION_ADDRESS: wallet }).destination).toBe(wallet)
+      expect(() => loadConfig({ ...env, DESTINATION_ADDRESS: value })).toThrow('DESTINATION_ADDRESS must be a checksummed address')
+    })
+
+    it('is refused as the zero address', () => {
+      expect(() => loadConfig({ ...env, DESTINATION_ADDRESS: zeroAddress })).toThrow('cannot be the zero address')
+    })
+  })
 })
 
 describe('forwarder addresses', () => {
+  it('puts the factory where contracts/script/Deploy.s.sol puts it, the same on every chain', () => {
+    // As `forge script contracts/script/Deploy.s.sol` prints it for this destination.
+    expect(factoryAddress(DESTINATION)).toBe(FACTORY)
+    expect(factoryAddress(getAddress('0x00000000000000000000000000000000000d3572'))).not.toBe(FACTORY)
+  })
+
+  it('deploys the factory as the CREATE2 deployer expects: the salt, then the code and its argument', () => {
+    const data = factoryDeployData(DESTINATION)
+    expect(slice(data, 0, 32)).toBe(keccak256(toHex('aquipay.forwarder-factory.v1')))
+    expect(slice(data, 32)).toBe(concatHex([FACTORY_BYTECODE, pad(DESTINATION.toLowerCase() as Hex)]))
+    expect(getContractAddress({ opcode: 'CREATE2', from: CREATE2_DEPLOYER, salt: slice(data, 0, 32), bytecode: slice(data, 32) })).toBe(
+      FACTORY,
+    )
+  })
+
   it('derives the implementation the factory creates with nonce 1', () => {
     // Values printed by the deploy script on a local chain.
     expect(implementationAddress(FACTORY)).toBe('0x4365848ad572dE7Ce47bE4EfEDa4619879608F3b')
@@ -215,6 +277,18 @@ describe('forwarder addresses', () => {
     expect(forwarderAddress(FACTORY, implementation, invoiceSalt('invoice-a'))).toBe(a)
     expect(forwarderAddress(FACTORY, implementation, invoiceSalt('invoice-b'))).not.toBe(a)
     expect(invoiceSalt('invoice-a')).toMatch(/^0x[0-9a-f]{64}$/)
+  })
+})
+
+describe('fullSweepGas', () => {
+  it('allows each address of a full batch its estimate and its flush gas on top', () => {
+    const config = loadConfig({ ...BASE_ENV, SWEEP_BATCH_SIZE: '3', SWEEP_FLUSH_GAS: '150000' })
+    // 50,000 around the flushes, 100,000 for each one's estimate, and its 150,000.
+    expect(fullSweepGas(config)).toBe(50_000n + 3n * (100_000n + 150_000n))
+  })
+
+  it('is held to the most gas one transaction may ask for, as the sweep is', () => {
+    expect(fullSweepGas(loadConfig({ ...BASE_ENV, SWEEP_FLUSH_GAS: String(TX_GAS_CAP) }))).toBe(TX_GAS_CAP)
   })
 })
 
@@ -344,6 +418,7 @@ describe('checkout page', () => {
 describe('roles and loops', () => {
   it('recognises valid roles only', () => {
     expect(isRole('watcher')).toBe(true)
+    expect(isRole('check')).toBe(true)
     expect(isRole('all')).toBe(true)
     expect(isRole('nope')).toBe(false)
   })

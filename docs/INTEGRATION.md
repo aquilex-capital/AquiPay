@@ -1,26 +1,25 @@
 # Integrating with AquiPay
 
-This guide is for the system that sells something and wants to accept USDT
-top-ups through AquiPay. The integration has three parts:
+For the backend that accepts USDT top-ups through AquiPay. You:
 
 1. Create an invoice when a user wants to top up.
 2. Show the user where to pay.
-3. Receive a webhook when the payment is credited.
+3. Credit the user when the webhook arrives.
 
-You need three values from whoever runs the gateway:
+Get three values from whoever runs the gateway:
 
-| Value | Used for |
+| Value | For |
 |---|---|
-| Base URL, e.g. `https://pay.example.com` | All API calls |
-| API key (`API_KEY`) | Authenticating your API calls |
-| Webhook secret (`WEBHOOK_SECRET`) | Verifying webhooks the gateway sends you |
+| Base URL, e.g. `https://pay.example.com` | API calls |
+| API key (`API_KEY`) | Authenticating API calls |
+| Webhook secret (`WEBHOOK_SECRET`) | Verifying webhooks |
 
-The gateway sends all webhooks to one URL, set in its own configuration
-(`WEBHOOK_URL`). Tell the operator which URL of yours to use.
+Give them your webhook URL in return. The gateway sends every webhook there
+(its `WEBHOOK_URL`).
 
 ## 1. Create an invoice
 
-Call this from your backend, never from a browser: the API key must stay secret.
+Call it from your backend. The API key must never reach a browser.
 
 ```sh
 curl -X POST https://pay.example.com/v1/invoices \
@@ -31,8 +30,8 @@ curl -X POST https://pay.example.com/v1/invoices \
 
 | Field | Required | Notes |
 |---|---|---|
-| `reference` | yes | Your own id for who or what is being topped up, 1 to 255 characters. Returned in every webhook. |
-| `metadata` | no | Any JSON object. Returned in every webhook. |
+| `reference` | yes | Your id for who or what gets topped up, 1 to 255 characters. Comes back in every webhook. |
+| `metadata` | no | Any JSON object. Comes back in every webhook. |
 
 Response, `201 Created`:
 
@@ -53,33 +52,30 @@ Response, `201 Created`:
 }
 ```
 
-Create a new invoice for each top-up a user starts. Store the `id` next to your
-own record if you want to look the invoice up later.
+Create one invoice per top-up. Store its `id` if you want to look it up later.
 
-The address is live until `expires_at`, ten minutes after creation unless the
-gateway sets `INVOICE_TTL_SECONDS`. Don't show it after that: start a new
-invoice instead. A payment that lands after `expires_at` is still credited if
-it lands within `LATE_PAYMENT_HOURS` (24) of it, on an hourly pass; one that
-lands later is not seen at all.
+Stop showing the address after `expires_at`, ten minutes by default, and
+create a new invoice instead. AquiPay still credits a payment that lands
+within 24 hours of expiry (`LATE_PAYMENT_HOURS`), on an hourly pass. It never
+sees later ones.
 
 ## 2. Show the user where to pay
 
-Pick one:
+Either:
 
-- **Hosted page.** Redirect the user to `checkout_url`. It shows the network
-  picker, the address, a QR code, how long the address stays live and live
-  payment status. Once the invoice expires, it stops showing the address and
-  says to start again from where the user came. Nothing else to build.
-- **Your own UI.** Show `address` and let the user choose from `networks`. Tell
-  them to send only USDT, only on the network they chose, and show that
-  network's `min_amount`.
+- **Redirect to `checkout_url`.** The hosted page shows a network picker, the
+  address, a QR code, a countdown and live payment status. Once the invoice
+  expires, it hides the address and sends the user back to start again.
+- **Build your own.** Show `address`, let the user pick from `networks`, and
+  show that network's `min_amount`. Tell them to send only USDT, only on the
+  network they picked.
 
-The same address is valid on every network in the list.
+The address is the same on every network in the list.
 
 ## 3. Receive the webhook
 
-When payments to an invoice are confirmed and reach the minimum, the gateway
-POSTs a `topup.confirmed` event to your webhook URL:
+Once confirmed payments to an invoice reach the minimum, the gateway POSTs
+`topup.confirmed` to your webhook URL:
 
 ```json
 {
@@ -102,16 +98,13 @@ POSTs a `topup.confirmed` event to your webhook URL:
 }
 ```
 
-Credit `data.amount` to the account identified by `data.reference`.
+Credit `data.amount` to `data.reference`. Your handler, in order:
 
-Your handler must do three things, in this order:
-
-1. **Verify the signature** (below). Reject with `401` if it fails.
-2. **Skip duplicates.** Delivery is at-least-once, so the same event can arrive
-   twice. Record `id` under a unique constraint, in the same database
-   transaction that credits the balance.
-3. **Respond with any 2xx within 10 seconds.** Anything else, or a timeout,
-   counts as a failure and is retried. Redirects are not followed.
+1. **Verifies the signature** (below), and answers `401` if it fails.
+2. **Skips duplicates.** The gateway may deliver an event twice. Record `id`
+   under a unique constraint, in the transaction that credits the balance.
+3. **Answers 2xx within 10 seconds.** The gateway retries anything else,
+   including timeouts and redirects.
 
 ### Verifying the signature
 
@@ -122,20 +115,17 @@ X-AquiPay-Signature: t=1795334977,v1=5f2c…
 X-AquiPay-Event-Id: 5dc6091a-0de7-4975-bda0-23a038cbfcaa
 ```
 
-To verify:
-
 1. Split the header into `t` (Unix seconds) and `v1` (hex).
-2. Reject if `t` is more than 5 minutes from your clock.
-3. Compute HMAC-SHA256 of the string `<t>.<raw request body>` with the webhook
-   secret as the key.
-4. Compare the result with `v1` using a constant-time comparison.
+2. Reject it if `t` is more than 5 minutes off your clock.
+3. Compute HMAC-SHA256 of `<t>.<raw request body>`, keyed with the webhook
+   secret.
+4. Compare it with `v1` in constant time.
 
-Use the raw body bytes exactly as received. Parsing the JSON and serialising it
-again changes the bytes and the signature will not match.
+Hash the raw body bytes as received. Parsing and re-serialising the JSON
+changes them, and the signature won't match.
 
-A complete receiver in TypeScript, using only Node built-ins, is in
-[`examples/webhook-receiver.ts`](../examples/webhook-receiver.ts). The same
-check in Python:
+[`examples/webhook-receiver.ts`](../examples/webhook-receiver.ts) is a
+complete receiver using only Node built-ins. In Python:
 
 ```python
 import hashlib, hmac, time
@@ -156,62 +146,60 @@ def is_authentic(secret: str, raw_body: bytes, header: str, tolerance: int = 300
 
 ### Retries
 
-A failed delivery is retried up to 20 times. The wait doubles each time,
-starting at 30 seconds and capped at 6 hours.
+The gateway tries each event 20 times. It waits 30 seconds after the first
+failure and doubles the wait each time, up to 6 hours.
 
 ## What to expect
 
-- **Amounts are decimal strings** in whole USDT (`"25.5"`). Parse them with a
-  decimal type or convert to integer micro-units. Do not use floating point for
-  balances.
-- **One invoice can produce several events.** Every time the uncredited
-  payments to an address reach the minimum, you get another `topup.confirmed`,
-  until the address stops being read.
-- **Small payments accumulate.** A transfer below the minimum is not credited
-  on its own. It waits, per invoice and per network, and is included in the next
-  event once the waiting total reaches the minimum. That is why `transfers` can
-  hold more than one entry; `amount` is always their sum.
-- **Minimums differ by network** (`min_amount` in `networks`). Payments on
-  different networks are not added together.
-- **Timing.** A payment is credited after the network's confirmation depth:
-  typically under a minute on Arbitrum, Optimism and BNB Smart Chain, and a few
-  minutes on Polygon and Ethereum.
+- **Amounts are decimal strings** in whole USDT (`"25.5"`). Use a decimal
+  type or integer micro-units, never floating point.
+- **One invoice can send several events.** You get another `topup.confirmed`
+  each time new payments to the address reach the minimum.
+- **Small payments add up.** A transfer below the minimum waits, per invoice
+  and network, until the total reaches it. So `transfers` can hold several
+  entries; `amount` is their sum.
+- **Each network has its own minimum** (`min_amount`). AquiPay doesn't add
+  payments across networks.
+- **Timing.** Credit follows the network's confirmations: under a minute on
+  Arbitrum, Optimism and BNB Smart Chain, a few minutes on Polygon and
+  Ethereum.
 
 ## Checking status without webhooks
 
-Use these to reconcile, or as a fallback if your webhook endpoint was down for
-longer than the retry window.
+For reconciliation, or if your endpoint was down longer than the retries
+last:
 
 | Request | Returns |
 |---|---|
-| `GET /v1/invoices/<id>` | The invoice with every transfer, each with `status` (`pending`, `confirmed`, `orphaned`) and `credited`. |
-| `GET /v1/invoices?reference=user-42` | Invoices for one of your references, newest first. |
-| `GET /v1/transfers?status=confirmed&credited=false` | Confirmed payments still waiting to reach the minimum. |
+| `GET /v1/invoices/<id>` | The invoice and its transfers, each with `status` (`pending`, `confirmed`, `orphaned`) and `credited`. |
+| `GET /v1/invoices?reference=user-42` | Invoices for one reference, newest first. |
+| `GET /v1/transfers?status=confirmed&credited=false` | Confirmed payments still below the minimum. |
 
-List endpoints return `{"data": [...]}` and accept `limit` (default 50, maximum 200).
+List endpoints return `{"data": [...]}` and take `limit` (default 50, at
+most 200).
 
 ## Errors
 
 | Status | Body | Meaning |
 |---|---|---|
-| `400` | `{"error": "invalid_request", "issues": [...]}` | The request body or query is malformed; `issues` says which field. |
+| `400` | `{"error": "invalid_request", "issues": [...]}` | Malformed body or query; `issues` names the field. |
 | `401` | `{"error": "unauthorized"}` | Missing or wrong API key. |
 | `404` | `{"error": "not_found"}` | No invoice with that id. |
 | `5xx` | `{"error": "internal_error"}` | Gateway problem. Safe to retry. |
 
 ## Testing locally
 
-1. Start the gateway on a local chain as described in the
+1. Start the gateway on a local chain, as in the
    [README](../README.md#local-development).
-2. Run the example receiver with the gateway's `WEBHOOK_SECRET`, and point the
-   gateway's `WEBHOOK_URL` at it:
+2. Start the example receiver. The default `.env` already points
+   `WEBHOOK_URL` at it.
 
    ```sh
    AQUIPAY_WEBHOOK_SECRET=change-me-too node examples/webhook-receiver.ts
    ```
 
-3. Create an invoice, then send mock USDT to its address from the pre-funded
-   local account and mine the confirmation blocks:
+3. Create an invoice, send it mock USDT from the pre-funded account, and
+   mine the confirmation blocks:
 
    ```sh
    docker compose exec -T anvil cast send <USDT_ADDRESS_LOCAL> \
@@ -221,8 +209,5 @@ List endpoints return `{"data": [...]}` and accept `limit` (default 50, maximum 
    docker compose exec -T anvil cast rpc anvil_mine 0x5 --rpc-url http://localhost:8545
    ```
 
-   Pay within the invoice's ten minutes, or set `INVOICE_TTL_SECONDS` higher
-   for testing.
-
-   `25000000` is 25 USDT (6 decimals). The receiver prints the credit within a
-   few seconds.
+   `25000000` is 25 USDT (6 decimals). Pay within ten minutes, or raise
+   `INVOICE_TTL_SECONDS`. The receiver prints the credit within seconds.
