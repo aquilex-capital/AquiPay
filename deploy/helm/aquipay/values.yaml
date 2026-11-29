@@ -10,7 +10,13 @@ config:
   publicBaseUrl: https://pay.example.com
   # Where topup.confirmed events are POSTed.
   webhookUrl: https://app.example.com/webhooks/aquipay
-  # ForwarderFactory address; identical on every chain.
+  # The wallet every payment is swept to, checksummed as your wallet shows it.
+  # The factory's address follows from it, the same on every chain, and the
+  # sweeper deploys the factory on its first sweep on each. Keep it the
+  # wallet the factory was made for, even after handing the factory to a new
+  # one with proposeDestination: a different value is a different factory.
+  destinationAddress: ""
+  # Only for a factory deployed some other way, with no destinationAddress.
   forwarderFactoryAddress: ""
   # One watcher Deployment is created per chain. Ethereum is left out: a
   # sweep there costs more than a small top-up is worth. Add it if yours are

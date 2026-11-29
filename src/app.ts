@@ -3,10 +3,11 @@ import { buildServer } from './api/server.ts'
 import type { Context } from './context.ts'
 import { migrate } from './db.ts'
 import { dispatchTick } from './dispatcher.ts'
+import { setupStatus } from './status.ts'
 import { sweepTick } from './sweeper.ts'
 import { watcherTick } from './watcher.ts'
 
-export const ROLES = ['api', 'watcher', 'dispatcher', 'sweeper', 'migrate', 'all'] as const
+export const ROLES = ['api', 'watcher', 'dispatcher', 'sweeper', 'migrate', 'check', 'all'] as const
 export type Role = (typeof ROLES)[number]
 
 export function isRole(value: string): value is Role {
@@ -34,6 +35,7 @@ export async function loop(
 /** Runs one role (or all of them) until `signal` aborts, then shuts down cleanly. */
 export async function run(role: Role, ctx: Context, signal: AbortSignal): Promise<void> {
   const { config, log } = ctx
+  if (role === 'check') return check(ctx)
   if (role === 'migrate' || role === 'all') {
     const applied = await migrate(ctx.sql)
     log.info({ applied }, 'migrations up to date')
@@ -78,4 +80,28 @@ export async function run(role: Role, ctx: Context, signal: AbortSignal): Promis
   }
   await server?.close()
   await Promise.all(tasks)
+}
+
+/**
+ * Reports what is set up on each chain and what is left to do, and fails if
+ * anything must be fixed first. Run once after installing, and any time later.
+ */
+async function check(ctx: Context): Promise<void> {
+  const { log } = ctx
+  const status = await setupStatus(ctx)
+  log.info(
+    { destination: status.destination, factory: status.factory },
+    status.destination
+      ? `payments are swept to ${status.destination}: make sure that is your wallet`
+      : `payments are swept by the factory at ${status.factory}`,
+  )
+  for (const problem of status.problems) log.error({}, problem)
+  for (const chain of status.chains) {
+    const { problems, warnings, ...facts } = chain
+    log.info(facts, chain.chain)
+    for (const problem of problems) log.error({ chain: chain.chain }, problem)
+    for (const warning of warnings) log.warn({ chain: chain.chain }, warning)
+  }
+  if (!status.ok) throw new Error('setup check found problems; see above')
+  log.info({}, 'setup check passed')
 }

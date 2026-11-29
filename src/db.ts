@@ -15,13 +15,24 @@ export function connect(databaseUrl: string): Sql {
 
 const MIGRATIONS_DIR = join(import.meta.dirname, '..', 'migrations')
 
+async function migrationFiles(dir: string): Promise<string[]> {
+  return (await readdir(dir)).filter((file) => file.endsWith('.sql')).sort()
+}
+
+/** The migrations not applied yet, without applying any or making the table that records them. */
+export async function pendingMigrations(sql: Sql, dir: string = MIGRATIONS_DIR): Promise<string[]> {
+  const [{ recorded }] = (await sql`select to_regclass('schema_migrations') is not null as recorded`) as [{ recorded: boolean }]
+  const applied = new Set(recorded ? (await sql`select name from schema_migrations`).map((row) => row.name as string) : [])
+  return (await migrationFiles(dir)).filter((file) => !applied.has(file))
+}
+
 /** Applies migrations/*.sql in name order, each in its own transaction. */
 export async function migrate(sql: Sql, dir: string = MIGRATIONS_DIR): Promise<string[]> {
   await sql`create table if not exists schema_migrations (
     name text primary key,
     applied_at timestamptz not null default now()
   )`
-  const files = (await readdir(dir)).filter((file) => file.endsWith('.sql')).sort()
+  const files = await migrationFiles(dir)
   const applied: string[] = []
   for (const file of files) {
     const body = await readFile(join(dir, file), 'utf8')

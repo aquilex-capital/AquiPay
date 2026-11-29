@@ -47,7 +47,7 @@ call at all, and with any number open it makes two per chain per poll.
   change, and that payment is in your wallet, to be returned by hand.
 - **API** serves the merchant endpoints and the hosted checkout page.
 
-All roles are one Docker image: `api | watcher | dispatcher | sweeper | migrate | all`.
+All roles are one Docker image: `api | watcher | dispatcher | sweeper | migrate | check | all`.
 
 ### Rules
 
@@ -68,9 +68,16 @@ npm install
 docker compose up -d               # Postgres + local chain (anvil)
 npm run contracts:build
 cp .env.example .env
-node scripts/dev-setup.ts >> .env  # deploys mock USDT + factory, appends their addresses, puts Multicall3 on anvil
+node scripts/dev-setup.ts >> .env  # deploys mock USDT, puts Multicall3 on anvil, appends DESTINATION_ADDRESS and USDT_ADDRESS_LOCAL
 npm run dev                        # all roles in one process, applies migrations
+npm run check                      # what is set up on-chain, and what is left to do
 ```
+
+As on a real chain, the factory is deployed by the sweeper on its first sweep.
+
+After changing anything in `contracts/src`, run `npm run contracts:embed`: the
+app keeps the factory's bytecode in `src/bytecode.ts`, as its address follows
+from it, and the tests fail until the two match.
 
 Tests:
 
@@ -96,6 +103,7 @@ All `/v1/*` requests need `Authorization: Bearer $API_KEY`.
 | `GET /v1/invoices/:id` | Invoice with its transfers. |
 | `GET /v1/invoices?reference=` | Look up invoices by your reference. |
 | `GET /v1/transfers?chain=&status=&credited=` | Recent transfers, for reconciliation. |
+| `GET /v1/status` | What is set up on each chain and what is left to do, as the `check` role reports it. |
 | `GET /checkout/:id` | Public hosted checkout page (QR code, network picker, countdown, live status). Once expired it no longer shows the address. |
 
 ### Webhook
@@ -130,21 +138,22 @@ All `/v1/*` requests need `Authorization: Bearer $API_KEY`.
 
 ## Going to production
 
-1. **Deploy the factory on each chain** with your wallet as `DESTINATION`. Any
-   funded key can broadcast; it gets no privileges. The address comes out the
-   same on every chain as long as `DESTINATION` is the same.
+There is nothing to deploy on-chain by hand. You give AquiPay the wallet to
+sweep to, `DESTINATION_ADDRESS`, and the factory's address follows from it,
+the same on every chain. Invoices work straight away: their addresses are
+worked out offline, and payments wait there. The sweeper deploys the factory
+on its first sweep on each chain, through the
+[CREATE2 deployer](https://github.com/Arachnid/deterministic-deployment-proxy)
+every chain has.
 
-   ```sh
-   docker run --rm -it -v "$PWD":/repo -w /repo \
-     -e DESTINATION=0xYourWallet --entrypoint forge ghcr.io/foundry-rs/foundry:stable \
-     script contracts/script/Deploy.s.sol --rpc-url <RPC_URL> --private-key <FUNDED_KEY> --broadcast
-   ```
+1. **Pick the destination wallet**, and copy its address checksummed, as your
+   wallet shows it; AquiPay refuses one without its checksum, as a typo there
+   sends every payment astray. If it is a Safe, deploy it on every chain you
+   enable first: elsewhere its address has no code, and the check says so.
 
-   Running it a second time on the same chain with the same `DESTINATION`
-   reverts, because the factory already exists at that address.
-
-2. **Create a sweeper key** and fund it with a little native token on each
-   chain (ETH, BNB, POL).
+2. **Create a sweeper key** (`cast wallet new`). It only pays gas, for the
+   factory's deployment and the sweeps; it cannot move funds anywhere but the
+   destination.
 
 3. **Build and push the image**: `docker build -t <registry>/aquipay:0.1.0 .`
 
@@ -159,7 +168,7 @@ All `/v1/*` requests need `Authorization: Bearer $API_KEY`.
 
    helm upgrade --install aquipay deploy/helm/aquipay \
      --set image.repository=<registry>/aquipay \
-     --set config.forwarderFactoryAddress=0x... \
+     --set config.destinationAddress=0xYourWallet \
      --set config.publicBaseUrl=https://pay.example.com \
      --set config.webhookUrl=https://app.example.com/webhooks/aquipay \
      --set ingress.enabled=true --set ingress.host=pay.example.com
@@ -168,6 +177,27 @@ All `/v1/*` requests need `Authorization: Bearer $API_KEY`.
    Migrations run as a pre-install/pre-upgrade hook. Postgres is external
    (any managed Postgres 13+).
 
+5. **Run the check** and do what it says: the `check` role (`kubectl exec
+   deploy/aquipay-sweeper -- node dist/main.js check`) reports, per chain,
+   the RPC, the token, Multicall3, the factory and the sweeper's gas, and
+   exits non-zero if something must be fixed. The same report is at
+   `GET /v1/status`, without the sweeper's balance where its key is not
+   mounted. Before the first sweep on a chain it asks you to **send the
+   sweeper gas** there, the address and amount included, enough for the
+   factory's deployment and a full batch. Until you do, payments are credited
+   as normal and wait at their addresses.
+
+To deploy the factory yourself instead, or on a chain the sweeper does not
+cover, run the deploy script; it makes the same factory at the same address,
+and the sweeper then uses it. Any funded key can broadcast; it gets no
+privileges.
+
+```sh
+docker run --rm -it -v "$PWD":/repo -w /repo \
+  -e DESTINATION=0xYourWallet --entrypoint forge ghcr.io/foundry-rs/foundry:stable \
+  script contracts/script/Deploy.s.sol --rpc-url <RPC_URL> --private-key <FUNDED_KEY> --broadcast
+```
+
 ### Before real money
 
 - **Verify the USDT contract addresses** in `src/config.ts` against Tether's
@@ -175,8 +205,15 @@ All `/v1/*` requests need `Authorization: Bearer $API_KEY`.
 - **The contracts are unaudited.** They are small and tested, but get a second
   pair of eyes on `contracts/src` before deploying.
 - **Send a small test payment on each chain** and confirm webhook and sweep.
-- **Changing the destination wallet** takes two transactions: the current wallet
-  calls `proposeDestination`, the new one calls `acceptDestination`.
+- **Changing the destination wallet** takes two transactions on each chain:
+  the current wallet calls `proposeDestination`, the new one calls
+  `acceptDestination`. Every address, past and future, then sweeps to the new
+  wallet. Leave `DESTINATION_ADDRESS` as it was: it names the wallet the
+  factory was made for, and a different value is a different factory, which
+  cannot sweep the invoices already made (the sweeper leaves those alone, and
+  the check reports them). Once any chain has handed over, the sweeper will
+  not deploy a factory on a new chain, as it would sweep to the old wallet:
+  deploy it there and hand it over yourself.
 
 ### Operations
 

@@ -1,6 +1,6 @@
-import { getAddress, isAddress, parseGwei, parseUnits, type Address, type Chain, type Hex } from 'viem'
+import { getAddress, isAddress, parseGwei, parseUnits, zeroAddress, type Address, type Chain, type Hex } from 'viem'
 import { arbitrum, bsc, foundry, mainnet, optimism, polygon } from 'viem/chains'
-import { implementationAddress } from './forwarder.ts'
+import { factoryAddress, implementationAddress } from './forwarder.ts'
 
 interface ChainDefaults {
   viemChain: Chain
@@ -122,6 +122,12 @@ export interface Config {
   webhookUrl?: string
   webhookSecret?: string
   factory: Address
+  /**
+   * The wallet the factory was made for, when it is given: the factory's
+   * address follows from it, and the sweeper can deploy the factory itself.
+   * It stays the original wallet after a handover (proposeDestination).
+   */
+  destination?: Address
   implementation: Address
   chains: ChainConfig[]
   sweeperPrivateKey?: Hex
@@ -207,8 +213,32 @@ function loadChain(env: Env, key: string): ChainConfig {
   }
 }
 
+/**
+ * DESTINATION_ADDRESS, from which the factory's address follows, or failing
+ * that the address of a factory deployed some other way. The destination is
+ * the one setting a typo in cannot be undone, so it must carry its checksum.
+ */
+function factoryOf(env: Env): { factory: Address; destination?: Address } {
+  const destination = env.DESTINATION_ADDRESS
+  if (!destination) {
+    if (!env.FORWARDER_FACTORY_ADDRESS) {
+      throw new Error('Missing required environment variable DESTINATION_ADDRESS, the wallet payments are swept to')
+    }
+    return { factory: address(env, 'FORWARDER_FACTORY_ADDRESS') }
+  }
+  if (!isAddress(destination) || destination !== getAddress(destination)) {
+    throw new Error('DESTINATION_ADDRESS must be a checksummed address, copied as your wallet shows it')
+  }
+  if (destination === zeroAddress) throw new Error('DESTINATION_ADDRESS cannot be the zero address')
+  const factory = factoryAddress(destination)
+  if (env.FORWARDER_FACTORY_ADDRESS && address(env, 'FORWARDER_FACTORY_ADDRESS') !== factory) {
+    throw new Error(`FORWARDER_FACTORY_ADDRESS is not the factory for DESTINATION_ADDRESS, which is ${factory}; leave it unset`)
+  }
+  return { factory, destination }
+}
+
 export function loadConfig(env: Env = process.env): Config {
-  const factory = address(env, 'FORWARDER_FACTORY_ADDRESS')
+  const { factory, destination } = factoryOf(env)
   const chainKeys = required(env, 'CHAINS').split(',').map((key) => key.trim().toLowerCase()).filter(Boolean)
   const sweeperKey = env.SWEEPER_PRIVATE_KEY
   if (sweeperKey && !/^0x[0-9a-fA-F]{64}$/.test(sweeperKey)) {
@@ -222,6 +252,7 @@ export function loadConfig(env: Env = process.env): Config {
     webhookUrl: env.WEBHOOK_URL,
     webhookSecret: env.WEBHOOK_SECRET,
     factory,
+    destination,
     implementation: implementationAddress(factory),
     chains: chainKeys.map((key) => loadChain(env, key)),
     sweeperPrivateKey: sweeperKey as Hex | undefined,

@@ -24,8 +24,19 @@ app.kubernetes.io/component: {{ .component }}
 {{- define "aquipay.env" -}}
 - name: CHAINS
   value: {{ .chains | default (join "," .root.Values.config.chains) | quote }}
+{{- with .root.Values.config }}
+{{- if not (or .destinationAddress .forwarderFactoryAddress) }}
+{{- fail "config.destinationAddress is required: the wallet payments are swept to" }}
+{{- end }}
+{{- with .destinationAddress }}
+- name: DESTINATION_ADDRESS
+  value: {{ . | quote }}
+{{- end }}
+{{- with .forwarderFactoryAddress }}
 - name: FORWARDER_FACTORY_ADDRESS
-  value: {{ required "config.forwarderFactoryAddress is required" .root.Values.config.forwarderFactoryAddress | quote }}
+  value: {{ . | quote }}
+{{- end }}
+{{- end }}
 - name: PUBLIC_BASE_URL
   value: {{ .root.Values.config.publicBaseUrl | quote }}
 - name: WEBHOOK_URL
