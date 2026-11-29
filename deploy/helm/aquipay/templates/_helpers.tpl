@@ -22,7 +22,7 @@ app.kubernetes.io/component: {{ .component }}
 
 {{/* Non-secret settings shared by every role. `chains` overrides the chain list. */}}
 {{- define "aquipay.env" -}}
-- name: CHAINS
+- name: CHAINS_ENABLED
   value: {{ .chains | default (join "," .root.Values.config.chains) | quote }}
 {{- with .root.Values.config }}
 {{- if not (or .destinationAddress .forwarderFactoryAddress) }}
@@ -37,8 +37,10 @@ app.kubernetes.io/component: {{ .component }}
   value: {{ . | quote }}
 {{- end }}
 {{- end }}
+{{- with .root.Values.config.publicBaseUrl }}
 - name: PUBLIC_BASE_URL
-  value: {{ .root.Values.config.publicBaseUrl | quote }}
+  value: {{ . | quote }}
+{{- end }}
 - name: WEBHOOK_URL
   value: {{ .root.Values.config.webhookUrl | quote }}
 {{- range $name, $value := .root.Values.config.extraEnv }}

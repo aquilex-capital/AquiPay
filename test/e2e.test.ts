@@ -288,7 +288,7 @@ describe('AquiPay', () => {
       WEBHOOK_URL: `http://127.0.0.1:${(receiver.address() as AddressInfo).port}/hook`,
       WEBHOOK_SECRET,
       FORWARDER_FACTORY_ADDRESS: factory,
-      CHAINS: 'local',
+      CHAINS_ENABLED: 'local',
       USDT_ADDRESS_LOCAL: usdt,
       RPC_URLS_LOCAL: `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`,
       MULTICALL3_ADDRESS_LOCAL: multicall,
@@ -440,7 +440,8 @@ describe('AquiPay', () => {
       expect(invoice).toMatchObject({
         reference: 'order-1',
         metadata: { plan: 'pro' },
-        checkout_url: `http://localhost:8080/checkout/${invoice.id}`,
+        // Without PUBLIC_BASE_URL, the host the request came in on (inject's default).
+        checkout_url: `http://localhost:80/checkout/${invoice.id}`,
         networks: [{ chain: 'local', chain_id: 31337, min_amount: '10', token_address: chain.usdt }],
         transfers: [],
       })
@@ -449,6 +450,25 @@ describe('AquiPay', () => {
       // Live for INVOICE_TTL_SECONDS.
       expect(Date.parse(invoice.expires_at) - Date.parse(invoice.created_at)).toBe(600_000)
       expect((await getInvoice(invoice.id)).expires_at).toBe(invoice.expires_at)
+    })
+
+    it('links to the checkout on the host the merchant called, as the proxy reports it', async () => {
+      const headers = { ...AUTH, host: 'pay.example.com', 'x-forwarded-proto': 'https' }
+      const created = await app.inject({ method: 'POST', url: '/v1/invoices', headers, payload: { reference: 'origin' } })
+      const { id } = created.json()
+      const link = `https://pay.example.com/checkout/${id}`
+      expect(created.json().checkout_url).toBe(link)
+      expect((await app.inject({ url: `/v1/invoices/${id}`, headers })).json().checkout_url).toBe(link)
+      const listed = (await app.inject({ url: '/v1/invoices?reference=origin', headers })).json()
+      expect(listed.data.map((invoice: InvoiceJson) => invoice.checkout_url)).toEqual([link])
+    })
+
+    it('keeps checkout links on PUBLIC_BASE_URL whatever host a request names', async () => {
+      const pinned = buildServer(withConfig({ publicBaseUrl: 'https://pay.example.com' }))
+      const headers = { ...AUTH, host: 'evil.example', 'x-forwarded-host': 'evil.example', 'x-forwarded-proto': 'http' }
+      const created = await pinned.inject({ method: 'POST', url: '/v1/invoices', headers, payload: { reference: 'pinned' } })
+      expect(created.json().checkout_url).toBe(`https://pay.example.com/checkout/${created.json().id}`)
+      await pinned.close()
     })
 
     it('makes invoices live for as long as INVOICE_TTL_SECONDS says', async () => {
@@ -2068,7 +2088,7 @@ describe('AquiPay', () => {
           DATABASE_URL: ctx.config.databaseUrl,
           API_KEY,
           FORWARDER_FACTORY_ADDRESS: ctx.config.factory,
-          CHAINS: 'local',
+          CHAINS_ENABLED: 'local',
           USDT_ADDRESS_LOCAL: usdt,
           RPC_URLS_LOCAL: RPC_URL,
           PORT: '18474',
@@ -2092,9 +2112,9 @@ describe('AquiPay', () => {
     })
 
     it('exits with an error when configuration is missing', async () => {
-      const { code, output } = await start(['api'], { CHAINS: '' }).exited
+      const { code, output } = await start(['api'], { CHAINS_ENABLED: '' }).exited
       expect(code).toBe(1)
-      expect(output).toContain('Missing required environment variable CHAINS')
+      expect(output).toContain('Missing required environment variable CHAINS_ENABLED')
     })
 
     it('runs migrate to completion', async () => {

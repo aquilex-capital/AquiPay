@@ -17,7 +17,8 @@ export interface Context {
 
 export function rpcTransport(chain: ChainConfig) {
   if (chain.rpcUrls.length === 0) {
-    throw new Error(`No RPC URLs configured for ${chain.key}; set RPC_URLS_${chain.key.toUpperCase()}`)
+    const urls = `RPC_URLS_${chain.key.toUpperCase()}`
+    throw new Error(`No RPC URLs configured for ${chain.key}; set ${chain.alchemy ? `ALCHEMY_API_KEY, or ${urls}` : urls}`)
   }
   // Tries providers in order and falls through on failure.
   return fallback(chain.rpcUrls.map((url) => http(url, { timeout: 15_000 })))

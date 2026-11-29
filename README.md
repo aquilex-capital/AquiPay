@@ -7,7 +7,7 @@ Your backend creates an invoice and gets a deposit address, live for ten
 minutes. AquiPay waits for confirmations on each USDT payment to it, sends
 your backend a signed webhook, and sweeps the money to your wallet.
 
-It fits a free RPC plan: with no checkout open it makes no RPC calls, and
+It fits a free Alchemy plan: with no checkout open it makes no RPC calls, and
 with any number open, two per chain per poll.
 
 - **Deploy it:** [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)

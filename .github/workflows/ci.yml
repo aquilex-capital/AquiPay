@@ -66,7 +66,7 @@ jobs:
           DATABASE_URL=postgres://aquipay:aquipay@127.0.0.1:54329/aquipay
           API_KEY=ci-smoke
           DESTINATION_ADDRESS=0x00000000000000000000000000000000000d3571
-          CHAINS=local
+          CHAINS_ENABLED=local
           USDT_ADDRESS_LOCAL=0x0000000000000000000000000000000000000001
           RPC_URLS_LOCAL=http://127.0.0.1:8545
           EOF

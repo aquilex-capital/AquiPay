@@ -24,7 +24,7 @@ const FACTORY = '0x8b12bEfA9826d5c2295256d1DB89c4b36ED3E90d'
 const BASE_ENV = {
   DATABASE_URL: 'postgres://localhost/aquipay',
   FORWARDER_FACTORY_ADDRESS: FACTORY,
-  CHAINS: 'arbitrum',
+  CHAINS_ENABLED: 'arbitrum',
 }
 
 describe('loadConfig', () => {
@@ -34,7 +34,7 @@ describe('loadConfig', () => {
     const config = loadConfig(BASE_ENV)
     expect(config).toMatchObject({
       port: 8080,
-      publicBaseUrl: 'http://localhost:8080',
+      publicBaseUrl: undefined,
       sweepIntervalMs: 3_600_000,
       sweepBatchSize: 50,
       sweepFlushGas: 150_000n,
@@ -62,14 +62,61 @@ describe('loadConfig', () => {
       multicall3: MULTICALL3,
       historicalReads: true,
       rpcUrls: [],
+      alchemy: true,
       maxGasPriceWei: undefined,
     })
+    expect(loadConfig({ ...BASE_ENV, PUBLIC_BASE_URL: '' }).publicBaseUrl).toBeUndefined()
+  })
+
+  it('serves every real chain from one Alchemy key', () => {
+    const config = loadConfig({ ...BASE_ENV, CHAINS_ENABLED: 'ethereum,arbitrum,optimism,polygon,bsc', ALCHEMY_API_KEY: 'k3y_-AZ09' })
+    expect(config.chains.map((chain) => chain.rpcUrls)).toEqual([
+      ['https://eth-mainnet.g.alchemy.com/v2/k3y_-AZ09'],
+      ['https://arb-mainnet.g.alchemy.com/v2/k3y_-AZ09'],
+      ['https://opt-mainnet.g.alchemy.com/v2/k3y_-AZ09'],
+      ['https://polygon-mainnet.g.alchemy.com/v2/k3y_-AZ09'],
+      ['https://bnb-mainnet.g.alchemy.com/v2/k3y_-AZ09'],
+    ])
+  })
+
+  it('lets RPC_URLS_<CHAIN> replace Alchemy for one chain', () => {
+    const [arbitrum, bsc] = loadConfig({
+      ...BASE_ENV,
+      CHAINS_ENABLED: 'arbitrum,bsc',
+      ALCHEMY_API_KEY: 'key',
+      RPC_URLS_BSC: 'https://bsc.example',
+    }).chains
+    expect(arbitrum!.rpcUrls).toEqual(['https://arb-mainnet.g.alchemy.com/v2/key'])
+    expect(bsc!.rpcUrls).toEqual(['https://bsc.example'])
+  })
+
+  it('gives the local chain no Alchemy URL', () => {
+    const usdt = '0x2279B7A0a67DB372996a5FaB50D91eAA73d2eBe6'
+    const [local] = loadConfig({ ...BASE_ENV, CHAINS_ENABLED: 'local', USDT_ADDRESS_LOCAL: usdt, ALCHEMY_API_KEY: 'key' }).chains
+    expect(local).toMatchObject({ rpcUrls: [], alchemy: false })
+  })
+
+  it('refuses a malformed Alchemy key without repeating it', () => {
+    const key = 'leaky/../key?x=1'
+    let message = ''
+    try {
+      loadConfig({ ...BASE_ENV, ALCHEMY_API_KEY: key })
+    } catch (err) {
+      message = (err as Error).message
+    }
+    expect(message).toBe('ALCHEMY_API_KEY must be letters, digits, - and _ only')
+    expect(message).not.toContain(key)
+  })
+
+  it('no longer reads CHAINS', () => {
+    const { CHAINS_ENABLED: _, ...env } = BASE_ENV
+    expect(() => loadConfig({ ...env, CHAINS: 'arbitrum' })).toThrow('Missing required environment variable CHAINS_ENABLED')
   })
 
   it('tunes every chain with one setting and one chain with its own', () => {
     const config = loadConfig({
       ...BASE_ENV,
-      CHAINS: 'arbitrum,bsc',
+      CHAINS_ENABLED: 'arbitrum,bsc',
       POLL_SECONDS: '30',
       POLL_SECONDS_BSC: '9',
       LOG_RANGE: '500',
@@ -101,7 +148,7 @@ describe('loadConfig', () => {
     // Each also has a form for every chain, which the chain's own overrides.
     const [arbitrum, bsc] = loadConfig({
       ...BASE_ENV,
-      CHAINS: 'arbitrum,bsc',
+      CHAINS_ENABLED: 'arbitrum,bsc',
       MIN_BLOCK_MS: '200',
       MIN_BLOCK_MS_BSC: '50',
       MULTICALL3_ADDRESS: multicall,
@@ -111,7 +158,7 @@ describe('loadConfig', () => {
   })
 
   it('polls Ethereum less often than the faster chains', () => {
-    const config = loadConfig({ ...BASE_ENV, CHAINS: 'ethereum,optimism,polygon,bsc' })
+    const config = loadConfig({ ...BASE_ENV, CHAINS_ENABLED: 'ethereum,optimism,polygon,bsc' })
     expect(config.chains.map((chain) => [chain.key, chain.pollMs, chain.minBlockMs])).toEqual([
       ['ethereum', 12_000, 6000],
       ['optimism', 5000, 500],
@@ -127,7 +174,7 @@ describe('loadConfig', () => {
   })
 
   it('pins each chain to its own USDT contract, decimals and minimum', () => {
-    const config = loadConfig({ ...BASE_ENV, CHAINS: ' Ethereum, arbitrum ,optimism,polygon,bsc,' })
+    const config = loadConfig({ ...BASE_ENV, CHAINS_ENABLED: ' Ethereum, arbitrum ,optimism,polygon,bsc,' })
     const byKey = Object.fromEntries(config.chains.map((chain) => [chain.key, chain]))
     expect(Object.keys(byKey)).toEqual(['ethereum', 'arbitrum', 'optimism', 'polygon', 'bsc'])
     expect(byKey.ethereum).toMatchObject({ usdt: '0xdAC17F958D2ee523a2206206994597C13D831ec7', minTopup: '20', minTopupRaw: 20_000_000n })
@@ -183,17 +230,17 @@ describe('loadConfig', () => {
 
   it('takes the local chain USDT address from the environment', () => {
     const usdt = '0x2279B7A0a67DB372996a5FaB50D91eAA73d2eBe6'
-    const config = loadConfig({ ...BASE_ENV, CHAINS: 'local', USDT_ADDRESS_LOCAL: usdt.toLowerCase() })
+    const config = loadConfig({ ...BASE_ENV, CHAINS_ENABLED: 'local', USDT_ADDRESS_LOCAL: usdt.toLowerCase() })
     expect(config.chains[0]).toMatchObject({ key: 'local', usdt, confirmations: 2n, pollMs: 1000, minBlockMs: 0 })
-    expect(() => loadConfig({ ...BASE_ENV, CHAINS: 'local' })).toThrow('USDT_ADDRESS_LOCAL')
+    expect(() => loadConfig({ ...BASE_ENV, CHAINS_ENABLED: 'local' })).toThrow('USDT_ADDRESS_LOCAL')
   })
 
   it.each([
     [{ DATABASE_URL: undefined }, 'Missing required environment variable DATABASE_URL'],
-    [{ CHAINS: undefined }, 'Missing required environment variable CHAINS'],
+    [{ CHAINS_ENABLED: undefined }, 'Missing required environment variable CHAINS_ENABLED'],
     [{ FORWARDER_FACTORY_ADDRESS: undefined }, 'Missing required environment variable DESTINATION_ADDRESS'],
     [{ FORWARDER_FACTORY_ADDRESS: '0x1234' }, 'FORWARDER_FACTORY_ADDRESS is not a valid address'],
-    [{ CHAINS: 'arbitrum,tron' }, 'Unknown chain "tron"'],
+    [{ CHAINS_ENABLED: 'arbitrum,tron' }, 'Unknown chain "tron"'],
     [{ PORT: '0' }, 'PORT must be a positive integer'],
     [{ PORT: 'http' }, 'PORT must be a positive integer'],
     [{ CONFIRMATIONS_ARBITRUM: '1.5' }, 'CONFIRMATIONS_ARBITRUM must be a positive integer'],
@@ -214,7 +261,7 @@ describe('loadConfig', () => {
   })
 
   describe('DESTINATION_ADDRESS', () => {
-    const env = { DATABASE_URL: BASE_ENV.DATABASE_URL, CHAINS: 'arbitrum', DESTINATION_ADDRESS: DESTINATION }
+    const env = { DATABASE_URL: BASE_ENV.DATABASE_URL, CHAINS_ENABLED: 'arbitrum', DESTINATION_ADDRESS: DESTINATION }
 
     it('is all it takes: the factory address follows from it', () => {
       const config = loadConfig(env)
@@ -448,6 +495,6 @@ describe('roles and loops', () => {
 describe('rpcTransport', () => {
   it('refuses to build a client for a chain with no RPC URLs', () => {
     const [chain] = loadConfig(BASE_ENV).chains
-    expect(() => rpcTransport(chain!)).toThrow('set RPC_URLS_ARBITRUM')
+    expect(() => rpcTransport(chain!)).toThrow('set ALCHEMY_API_KEY, or RPC_URLS_ARBITRUM')
   })
 })
